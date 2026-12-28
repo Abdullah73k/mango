@@ -293,6 +293,27 @@ priv fn run_lab_on_path(
     }
 }
 
+priv fn load_brand_logo_image() -> Option<image.Image> needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let candidates: [str; 4] = [
+        std.path.join(home, "Applications/Mango.app/Contents/Resources/icons/logo_128.png"),
+        "/Applications/Mango.app/Contents/Resources/icons/logo_128.png",
+        std.path.join(home, ".cache/mango/icons/logo_128.png"),
+        "assets/logo_128.png"
+    ]
+    for i in 0..4u64 {
+        let p = candidates[i]
+        let ok = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+        if !ok { continue }
+        let raw = std.sys.Fs.read(p) catch { std.sys.IoError { .. } => continue }
+        let dec = try image.decode(raw.view_of(), image.Caps.default())
+        if dec is .Ok(img) {
+            return .Some(move img)
+        }
+    }
+    .None
+}
+
 priv fn resolve_sample_path(which: u8) -> str needs { std.sys.Env, std.sys.Fs } {
     let home = std.sys.Env.var("HOME") ?? ""
     if which == 1u8 {
@@ -378,12 +399,20 @@ pub fn run_desktop_app() -> u8 needs { OrtSys, ShieldSys, MangoEngineSys, ui.Win
     r.set_idle_wait_ms(60_000u64)
 
     let dock_synced_once = false
+    let logo_uploaded = false
     let last_tray_active: i32 = -1i32
     let last_tray_paused: i32 = -1i32
     let last_tray_regs: u64 = 999999999u64
     refresh_telemetry_and_tray(mut s, mut last_tray_active, mut last_tray_paused, mut last_tray_regs)
 
     while r.next(mut s, build_app_shell, draw_app_main, update_app_state) {
+        if !logo_uploaded {
+            logo_uploaded = true
+            if load_brand_logo_image() is .Some(logo_img) {
+                s.logo_id = upload_or_replace_tex(mut r, s.logo_id, logo_img)
+                r.invalidate(WinId.Main)
+            }
+        }
         if !dock_synced_once {
             dock_synced_once = true
             if !s.cfg.system.show_dock_icon {
@@ -601,6 +630,10 @@ pub fn run_ui_qa_render(out_dir: str) -> u8 needs { OrtSys, ui.WindowHost, std.s
         return 1u8
     }
     defer win.close()
+
+    if load_brand_logo_image() is .Some(logo_img) {
+        s.logo_id = win.upload_image(logo_img.pixels.view_of(), logo_img.w.to_u64(), logo_img.h.to_u64())
+    }
 
     let sample = resolve_sample_path(1u8)
     if !sample.is_empty() && s.lab_models.is_loaded() {

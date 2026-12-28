@@ -1,4 +1,23 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#db2777"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">N</text>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1e242c"/>
+      <stop offset="100%" stop-color="#0d1117"/>
+    </linearGradient>
+    <linearGradient id="mango" x1="0.15" y1="0.1" x2="0.85" y2="0.95">
+      <stop offset="0%" stop-color="#ef4444"/>
+      <stop offset="48%" stop-color="#f97316"/>
+      <stop offset="100%" stop-color="#facc15"/>
+    </linearGradient>
+    <linearGradient id="leaf" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#4ade80"/>
+      <stop offset="100%" stop-color="#15803d"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="15" fill="url(#bg)"/>
+  <path d="M36 17 C49 18 52 34 43 47 C36 56 21 57 17 49 C14 43 18 36 20 28 C22 20 28 16 36 17 Z" fill="url(#mango)" stroke="#2b1710" stroke-width="1.6"/>
+  <path d="M25 26 C22.5 31 22 36 23.5 40" fill="none" stroke="#fff7ed" stroke-width="2.4" stroke-linecap="round" opacity="0.85"/>
+  <path d="M36 18 L38.5 10.5" fill="none" stroke="#78350f" stroke-width="2.6" stroke-linecap="round"/>
+  <path d="M37 14 C44 8 53 11 55 19 C48 19 42 17 37 14 Z" fill="url(#leaf)" stroke="#14532d" stroke-width="1.2"/>
+  <path d="M36 13 C30 7 22 8 18 14 C24 15.5 30 15 36 13 Z" fill="url(#leaf)" stroke="#14532d" stroke-width="1.2"/>
 </svg>

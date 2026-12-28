@@ -89,6 +89,7 @@ pub struct UiAppState {
     pub window_visible: bool = true
     pub qa_instant_motion: bool = false
     pub wake_fd: i32 = -1i32
+    pub logo_id: ui.ImageId = ui.ImageId.none()
 
     // Live background engine telemetry (zero main-thread capture/inference!)
     pub lab_models: OrtModels
@@ -219,18 +220,29 @@ priv fn draw_sidebar(s: UiAppState, p: UiPalette, mut v: ui.View<AppMsg>) {
     }
 
     v.col("sidebar", ui.Box { w: .Fixed { pt: 204.0 }, h: .Fill, gap: 4.0, style: side_st }) { mut v =>
-        // Brand Header
+        // Brand Header (renders the actual Mango app logo!)
         let brand_pad = v.style(ui.Style { pad: ui.Insets { left: 4.0, top: 0.0, right: 4.0, bottom: 12.0 } })
         v.row("brand", ui.Box { w: .Fill, h: .Hug, gap: 9.0, align: .Center, style: brand_pad }) { mut v =>
-            let badge_st = v.style(ui.Style {
-                bg: .Some(p.accent_soft)
-                border_w: 1.0
-                border: .Some(p.accent.with_alpha(0.40))
-                radius: 7.0
-                corners: .Squircle
-            })
-            v.row("mark", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: badge_st }) { mut v =>
-                v.system_symbol("ic", "shield.lefthalf.filled", 15.0, 13.0, ui.FACE_SEMIBOLD, .Color { color: p.accent })
+            if !s.logo_id.is_none() {
+                let logo_st = v.style(ui.Style {
+                    border_w: 1.0
+                    border: .Some(p.border)
+                    radius: 7.0
+                    corners: .Rounded
+                    clip_children: true
+                })
+                v.image_styled("mark_img", ui.Size { w: 28.0, h: 28.0 }, s.logo_id, logo_st)
+            } else {
+                let badge_st = v.style(ui.Style {
+                    bg: .Some(p.accent_soft)
+                    border_w: 1.0
+                    border: .Some(p.accent.with_alpha(0.40))
+                    radius: 7.0
+                    corners: .Squircle
+                })
+                v.row("mark", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: badge_st }) { mut v =>
+                    v.system_symbol("ic", "shield.lefthalf.filled", 15.0, 13.0, ui.FACE_SEMIBOLD, .Color { color: p.accent })
+                }
             }
             v.col("title_col", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
                 let title_st = v.style(ui.Style {

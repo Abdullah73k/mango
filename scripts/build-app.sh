@@ -87,7 +87,7 @@ mkdir -p \
 cp "$BUILT_BIN" "$BUNDLE/Contents/MacOS/$EXEC_NAME"
 chmod 0755 "$BUNDLE/Contents/MacOS/$EXEC_NAME"
 cp "$ROOT/assets/AppIcon.icns" "$BUNDLE/Contents/Resources/AppIcon.icns"
-for icon in menubar-idle@2x.png menubar-active@2x.png; do
+for icon in logo_128.png menubar-idle@2x.png menubar-active@2x.png; do
   [ -f "$ROOT/assets/$icon" ] && cp "$ROOT/assets/$icon" "$BUNDLE/Contents/Resources/icons/$icon"
 done
 [ -f "$ROOT/LICENSE" ] && cp "$ROOT/LICENSE" "$BUNDLE/Contents/Resources/LICENSE"
@@ -275,6 +275,13 @@ if [ "$DO_INSTALL" = 1 ]; then
 
   rm -rf "$INSTALLED"
   mv "$STAGED" "$INSTALLED"
+  touch "$INSTALLED"
+
+  # Sync icons to ~/.cache/mango/icons so CLI/dev runs also show the Mango logo
+  mkdir -p "$HOME/.cache/mango/icons"
+  for icon in logo_128.png menubar-idle@2x.png menubar-active@2x.png; do
+    [ -f "$ROOT/assets/$icon" ] && cp -f "$ROOT/assets/$icon" "$HOME/.cache/mango/icons/$icon"
+  done
 
   mkdir -p "$HOME/.local/bin"
   ln -sf "$INSTALLED/Contents/MacOS/$EXEC_NAME" "$HOME/.local/bin/$EXEC_NAME"

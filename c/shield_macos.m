@@ -352,8 +352,24 @@ int32_t shield_tray_poll_action(void) {
             desc = @"Mango Shield Active";
         }
 
-        NSImage *img = [NSImage imageWithSystemSymbolName:symbolName
-                                 accessibilityDescription:desc];
+        NSString *iconName = (active && !paused) ? @"menubar-active@2x" : @"menubar-idle@2x";
+        NSString *iconPath = [[NSBundle mainBundle] pathForResource:iconName
+                                                             ofType:@"png"
+                                                        inDirectory:@"icons"];
+        if (!iconPath) {
+            NSString *fallback = [NSHomeDirectory() stringByAppendingPathComponent:
+                [NSString stringWithFormat:@".cache/mango/icons/%@.png", iconName]];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:fallback]) {
+                iconPath = fallback;
+            }
+        }
+        NSImage *img = iconPath ? [[NSImage alloc] initWithContentsOfFile:iconPath] : nil;
+        if (img) {
+            img.size = NSMakeSize(18.0, 18.0);
+        } else {
+            img = [NSImage imageWithSystemSymbolName:symbolName
+                            accessibilityDescription:desc];
+        }
         if (!img) {
             img = [NSImage imageWithSystemSymbolName:@"shield.lefthalf.filled"
                             accessibilityDescription:desc];
