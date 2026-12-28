@@ -1,28 +1,26 @@
 namespace noramlmanga
 
-test "softmax_dbrating handles both probabilities and raw logits" {
+test "gate rating normalizes both 3-class anime_rating and 4-class dbrating" {
+    let safe_3: [f32; 3] = [0.94, 0.04, 0.02]
+    let g3s = softmax_gate_rating(safe_3, true)
+    assert g3s.general > 0.90 && g3s.risk < 0.08
+
+    let nsfw_3: [f32; 3] = [0.12, 0.38, 0.50]
+    let g3n = softmax_gate_rating(nsfw_3, true)
+    assert g3n.risk > 0.85
+
     let safe_probs: [f32; 4] = [0.92, 0.05, 0.02, 0.01]
-    let sp = softmax_dbrating(safe_probs)
+    let sp = softmax_gate_rating(safe_probs, false)
     assert sp.general > 0.90
     assert sp.risk < 0.05
 
-    let ecchi_probs: [f32; 4] = [0.08, 0.16, 0.56, 0.20]
-    let ep = softmax_dbrating(ecchi_probs)
-    assert ep.questionable > 0.55
-    assert ep.risk > 0.78
-
-    let safe_logits: [f32; 4] = [4.0, 0.2, -2.0, -3.0]
-    let safe = softmax_dbrating(safe_logits)
-    assert safe.general > 0.95
-    assert safe.risk < 0.05
-
     let ecchi_logits: [f32; 4] = [-1.5, 0.0, 2.2, 0.8]
-    let ecchi = softmax_dbrating(ecchi_logits)
+    let ecchi = softmax_gate_rating(ecchi_logits, false)
     assert ecchi.questionable > 0.65
     assert ecchi.risk > 0.80
 }
 
-test "nms keeps separate breasts and crotch without merging across torso" {
+test "nms keeps separate breasts and crotch and male-chest veto drops male chest FP" {
     let dets: Vec<DetBox> = [
         DetBox { kind: .Breasts, conf: 0.92, rect: Rect { x1: 100.0, y1: 100.0, x2: 240.0, y2: 220.0 } },
         DetBox { kind: .Breasts, conf: 0.70, rect: Rect { x1: 105.0, y1: 104.0, x2: 238.0, y2: 218.0 } },
@@ -32,9 +30,15 @@ test "nms keeps separate breasts and crotch without merging across torso" {
     assert kept.len() == 2
     assert kept[0].kind == .Breasts
     assert kept[1].kind == .Crotch
+
+    let male_boxes: Vec<Rect> = [Rect { x1: 110.0, y1: 105.0, x2: 235.0, y2: 215.0 }]
+    let (vetoed_out, n_veto) = apply_male_chest_veto(move kept, male_boxes.view_of(), 0.25)
+    assert n_veto == 1u64
+    assert vetoed_out.len() == 1
+    assert vetoed_out[0].kind == .Crotch
 }
 
-test "selective blur blurs explicit region while preserving speech bubble and torso gap" {
+test "styled censor blurs explicit region while preserving speech bubble and torso gap" {
     let w: u32 = 120
     let h: u32 = 160
     let px: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4, 255u8)
@@ -64,7 +68,6 @@ test "selective blur blurs explicit region while preserving speech bubble and to
     assert out.pixels[(88u64 * 120 + 50) * 4] == img.pixels[(88u64 * 120 + 50) * 4]
     assert out.pixels[(42u64 * 120 + 85) * 4] == img.pixels[(42u64 * 120 + 85) * 4]
 
-    // Verify all 4 visual styles execute cleanly and preserve speech bubble shield
     let styles: [BlurStyle; 4] = [.Gaussian, .FrostedSteam, .PixelMosaic, .SoftDim]
     for i in 0..4u64 {
         let cfg = BlurConfig { style: styles[i], blur_radius: 8u32, mosaic_block_size: 8u32 }
@@ -73,8 +76,11 @@ test "selective blur blurs explicit region while preserving speech bubble and to
     }
 }
 
-test "AppConfig JSON roundtrip and sanitize bounds" {
+test "AppConfig JSON roundtrip, defaults, and sanitize bounds" {
     let cfg = default_app_config()
+    assert cfg.protection.scroll_tracking
+    assert cfg.detection.male_chest_veto
+    assert cfg.appearance.accent == .Mango
     cfg.detection.gate_thresh = 0.01
     cfg.blur.radius = 999u32
     cfg.appearance.accent = .Violet
@@ -90,29 +96,17 @@ test "AppConfig JSON roundtrip and sanitize bounds" {
     assert decoded.blur.style == .FrostedSteam
 }
 
-test "frame_coarse_hash detects pixel changes and stays stable on identical frames" {
-    let a: Vec<u8> = Vec.filled(64u64 * 64u64 * 4u64, 180u8)
-    let b = a.clone()
-    let ha = frame_coarse_hash(a.view_of(), 64u32, 64u32)
-    let hb = frame_coarse_hash(b.view_of(), 64u32, 64u32)
-    assert ha == hb && ha != 0u64
-    b[(32u64 * 64u64 + 32u64) * 4u64] = 0u8
-    b[(32u64 * 64u64 + 32u64) * 4u64 + 1u64] = 0u8
-    b[(32u64 * 64u64 + 32u64) * 4u64 + 2u64] = 0u8
-    let hc = frame_coarse_hash(b.view_of(), 64u32, 64u32)
-    assert hc != ha
-}
-
-test "headless UI renders all 6 tabs with zero strict layout lint findings" {
+test "headless Mango UI renders all 6 tabs with zero strict layout lint findings" {
     provide { ui.WindowHost } {
-        let win = ui.Window.open(860.0, 620.0, "LintTest", .Dark, .Headless { scale: .Retina2x })
+        let win = ui.Window.open(860.0, 620.0, "MangoLintTest", .Dark, .Headless { scale: .Retina2x })
         assert win.is_open()
         defer win.close()
         let scene = ui.Scene.open<AppMsg>(2048u64, 860.0, 620.0)
         scene.prefer(.Instant)
         let s = UiAppState {
             cfg: default_app_config(),
-            models: OrtModels.empty(),
+            lab_models: OrtModels.empty(),
+            engine_models_ready: true,
             screen_permission: false,
             qa_instant_motion: true,
             active_app_name: "Brave Browser"

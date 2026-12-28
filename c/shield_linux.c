@@ -62,9 +62,9 @@ static int shield_xdg_autostart_path(char *out, size_t out_cap) {
     const char *home = getenv("HOME");
     int n = 0;
     if (xdg && xdg[0] != '\0') {
-        n = snprintf(out, out_cap, "%s/autostart/com.abdullah.noramlmanga.desktop", xdg);
+        n = snprintf(out, out_cap, "%s/autostart/com.abdullah.mango.desktop", xdg);
     } else if (home && home[0] != '\0') {
-        n = snprintf(out, out_cap, "%s/.config/autostart/com.abdullah.noramlmanga.desktop", home);
+        n = snprintf(out, out_cap, "%s/.config/autostart/com.abdullah.mango.desktop", home);
     } else {
         return -1;
     }
@@ -117,7 +117,7 @@ int32_t shield_set_launch_at_login(int32_t enabled, const char *app_exec_path) {
         f,
         "[Desktop Entry]\n"
         "Type=Application\n"
-        "Name=NoramlManga\n"
+        "Name=Mango\n"
         "Comment=Live Manga Screen Shield\n"
         "Exec=%s\n"
         "X-GNOME-Autostart-enabled=true\n",

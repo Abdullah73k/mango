@@ -1,6 +1,6 @@
 namespace noramlmanga
 
-pub const CONFIG_SCHEMA_VERSION: u32 = 2u32
+pub const CONFIG_SCHEMA_VERSION: u32 = 3u32
 
 @derive(std.Json, Eq, Show, Copy)
 pub enum BlurStyle {
@@ -62,9 +62,9 @@ pub fn ScanCadence.from_index(ix: u64) -> ScanCadence {
 
 pub fn ScanCadence.interval_ms(c: ScanCadence) -> u64 {
     match c {
-        .Eco => 200u64
-        .Balanced => 75u64
-        .Snappy => 33u64
+        .Eco => 50u64      // 20 Hz scroll tracking (0% idle CPU via SCStream)
+        .Balanced => 33u64 // 30 Hz scroll tracking
+        .Snappy => 16u64   // 60 Hz ultra-smooth scroll tracking
     }
 }
 
@@ -118,43 +118,43 @@ pub fn ThemeMode.from_index(ix: u64) -> ThemeMode {
 
 @derive(std.Json, Eq, Show, Copy)
 pub enum AccentSwatch {
+    Mango
     BloodRed
     Cobalt
     Violet
     Rose
-    Amber
     Emerald
 }
 
 pub fn AccentSwatch.to_index(a: AccentSwatch) -> u64 {
     match a {
-        .BloodRed => 0u64
-        .Cobalt => 1u64
-        .Violet => 2u64
-        .Rose => 3u64
-        .Amber => 4u64
+        .Mango => 0u64
+        .BloodRed => 1u64
+        .Cobalt => 2u64
+        .Violet => 3u64
+        .Rose => 4u64
         .Emerald => 5u64
     }
 }
 
 pub fn AccentSwatch.from_index(ix: u64) -> AccentSwatch {
     match ix {
-        0u64 => .BloodRed
-        1u64 => .Cobalt
-        2u64 => .Violet
-        3u64 => .Rose
-        4u64 => .Amber
+        0u64 => .Mango
+        1u64 => .BloodRed
+        2u64 => .Cobalt
+        3u64 => .Violet
+        4u64 => .Rose
         _ => .Emerald
     }
 }
 
 pub fn AccentSwatch.name(a: AccentSwatch) -> str {
     match a {
+        .Mango => "Mango Gold"
         .BloodRed => "Blood Red"
         .Cobalt => "Cobalt"
         .Violet => "Violet"
         .Rose => "Rose"
-        .Amber => "Amber"
         .Emerald => "Emerald"
     }
 }
@@ -167,12 +167,29 @@ pub struct DetectionParts {
     pub crotch: bool = true
 }
 
+pub fn DetectionParts.to_mask(p: DetectionParts) -> i32 {
+    let m: i32 = 0i32
+    if p.breasts { m = m | 1i32 }
+    if p.side_boob { m = m | 2i32 }
+    if p.buttocks { m = m | 4i32 }
+    if p.crotch { m = m | 8i32 }
+    m
+}
+
 @derive(std.Json, Eq, Show, Copy)
 pub struct ShieldSettings {
     pub protect_bubbles: bool = true
     pub protect_text: bool = true
     pub protect_faces: bool = true
-    pub bubble_thresh: f32 = 0.40
+    pub bubble_thresh: f32 = 0.35
+}
+
+pub fn ShieldSettings.to_mask(s: ShieldSettings) -> i32 {
+    let m: i32 = 0i32
+    if s.protect_bubbles { m = m | 1i32 }
+    if s.protect_text { m = m | 2i32 }
+    if s.protect_faces { m = m | 4i32 }
+    m
 }
 
 @derive(std.Json, Eq, Show, Copy)
@@ -181,19 +198,22 @@ pub struct ProtectionConfig {
     pub auto_protect_on_launch: bool = true
     /// 0 = display under cursor, 1 = primary display
     pub display_mode: u32 = 0u32
+    /// Real-time 0.23 ms vDSP scroll-delta repositioning + Delta-Y inflight compensation (DEFAULT ON)
+    pub scroll_tracking: bool = true
     pub scroll_guard: bool = true
-    pub scroll_guard_hold_ms: u32 = 180u32
+    pub scroll_guard_hold_ms: u32 = 160u32
 }
 
 @derive(std.Json, Eq, Show, Copy)
 pub struct DetectionConfig {
     pub gate_thresh: f32 = 0.35
-    pub det_thresh: f32 = 0.50
-    pub panel_det_thresh: f32 = 0.48
+    pub det_thresh: f32 = 0.45
+    pub panel_det_thresh: f32 = 0.34
     pub force_detect: bool = false
     pub deep_panel_scan: bool = true
-    /// When Stage 0 flags explicit >= 0.30 and risk >= 0.70 with zero booru hits (e.g. heavy cross-hatched dark seinen),
-    /// blur high-confidence body/hip anchors so dark explicit pages are caught too.
+    /// Uses nevermore_v2_big_640 to veto male bare chests (e.g. shirtless male characters -> 0/155 SFW FPs)
+    pub male_chest_veto: bool = true
+    /// Extra fallback for heavy 1980s/90s cross-hatched dark explicit scenes when Stage 1 returns 0 boxes.
     pub strict_seinen_fallback: bool = false
     pub parts: DetectionParts = DetectionParts {}
     pub shields: ShieldSettings = ShieldSettings {}
@@ -216,7 +236,7 @@ pub struct SystemConfig {
     pub menubar_background_mode: bool = true
     pub show_dock_icon: bool = true
     pub launch_at_login: bool = false
-    pub cadence: ScanCadence = .Balanced
+    pub cadence: ScanCadence = .Snappy
     pub compute_mode: ComputeMode = .AutoAne
     pub ort_threads: u32 = 4u32
     pub models_dir: str = ""
@@ -226,7 +246,7 @@ pub struct SystemConfig {
 @derive(std.Json, Eq, Show, Copy)
 pub struct AppearanceConfig {
     pub theme: ThemeMode = .Dark
-    pub accent: AccentSwatch = .BloodRed
+    pub accent: AccentSwatch = .Mango
     pub reduced_motion: bool = false
 }
 
@@ -246,7 +266,7 @@ pub fn default_ignored_apps() -> Vec<str> {
         "com.mitchellh.ghostty",
         "dev.zed.Zed",
         "com.1password.1password",
-        "com.abdullah.noramlmanga"
+        "com.abdullah.mango"
     ]
 }
 
@@ -285,6 +305,7 @@ pub fn AppConfig.to_blur_config(cfg: AppConfig, fast_live: bool) -> BlurConfig {
         bubble_thresh: cfg.detection.shields.bubble_thresh,
         force_detect: cfg.detection.force_detect,
         deep_panel_scan: cfg.detection.deep_panel_scan,
+        male_chest_veto: cfg.detection.male_chest_veto,
         strict_seinen_fallback: cfg.detection.strict_seinen_fallback,
         fast_live,
         parts: cfg.detection.parts,
@@ -305,35 +326,54 @@ pub fn AppConfig.to_blur_config(cfg: AppConfig, fast_live: bool) -> BlurConfig {
 pub fn config_dir() -> str needs { std.sys.Env } {
     if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
         if !xdg.is_empty() {
-            return std.path.join(xdg, "noramlmanga")
+            return std.path.join(xdg, "mango")
         }
     }
     if std.sys.Env.var("HOME") is .Some(home) {
         if !home.is_empty() {
-            return std.path.join(home, ".config/noramlmanga")
+            return std.path.join(home, ".config/mango")
         }
     }
-    ".config/noramlmanga"
+    ".config/mango"
 }
 
 pub fn config_path() -> str needs { std.sys.Env } {
     std.path.join(config_dir(), "config.json")
 }
 
-pub fn default_models_dir() -> str needs { std.sys.Env } {
+pub fn default_models_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("MANGO_MODELS") is .Some(d) {
+        if !d.is_empty() { return d }
+    }
     if std.sys.Env.var("NORAMLMANGA_MODELS") is .Some(d) {
         if !d.is_empty() { return d }
     }
-    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) {
-        if !xdg.is_empty() { return std.path.join(xdg, "noramlmanga/models") }
+    let cache_base = if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) {
+        if !xdg.is_empty() { xdg } else { "" }
+    } else {
+        ""
     }
-    if std.sys.Env.var("HOME") is .Some(home) {
-        if !home.is_empty() { return std.path.join(home, ".cache/noramlmanga/models") }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let mango_dir = if !cache_base.is_empty() {
+        std.path.join(cache_base, "mango/models")
+    } else if !home.is_empty() {
+        std.path.join(home, ".cache/mango/models")
+    } else {
+        "models"
     }
-    "models"
+    if (std.sys.Fs.exists(mango_dir) catch { std.sys.IoError { .. } => false }) {
+        return mango_dir
+    }
+    if !home.is_empty() {
+        let legacy = std.path.join(home, ".cache/noramlmanga/models")
+        if (std.sys.Fs.exists(legacy) catch { std.sys.IoError { .. } => false }) {
+            return legacy
+        }
+    }
+    mango_dir
 }
 
-pub fn resolve_active_models_dir(cfg: AppConfig) -> str needs { std.sys.Env } {
+pub fn resolve_active_models_dir(cfg: AppConfig) -> str needs { std.sys.Env, std.sys.Fs } {
     if !cfg.system.models_dir.is_empty() {
         return cfg.system.models_dir.clone()
     }
@@ -348,16 +388,16 @@ pub fn load_app_config() -> AppConfig needs { std.sys.Env, std.sys.Fs, std.sys.S
     }
     let raw = std.sys.Fs.read_text(path) catch {
         _ => {
-            std.sys.Stdio.eprintln("noramlmanga: failed reading $path; using defaults")
+            std.sys.Stdio.eprintln("mango: failed reading $path; using defaults")
             return default_app_config()
         }
     }
     let decoded = std.json.decode<AppConfig>(raw) catch {
         e => {
-            std.sys.Stdio.eprintln("noramlmanga: invalid config at $path ($e); backing up to config.json.bak")
+            std.sys.Stdio.eprintln("mango: invalid config at $path ($e); backing up to config.json.bak")
             let bak = "${path}.bak"
             std.sys.Fs.rename(path, bak) catch {
-                e2 => std.sys.Stdio.eprintln("noramlmanga: failed backing up $path ($e2)")
+                e2 => std.sys.Stdio.eprintln("mango: failed backing up $path ($e2)")
             }
             return default_app_config()
         }

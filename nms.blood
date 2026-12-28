@@ -1,8 +1,27 @@
 namespace noramlmanga
 
-/// Normalize `deepghs/anime_dbrating` output: [general, sensitive, questionable, explicit].
+/// Normalize Stage-0 gatekeeper output:
+///   - 3-class `deepghs/anime_rating` (`[safe, r15, r18]`): `risk = 1.0 - safe` (`r15 + r18`)
+///   - 4-class `deepghs/anime_dbrating` (`[general, sensitive, questionable, explicit]`): `risk = q + e + 0.25*s`
 /// Handles both already-normalized probabilities in [0, 1] and raw logits cleanly.
-pub fn softmax_dbrating(vals: [f32]) -> GateScore {
+pub fn softmax_gate_rating(vals: [f32], is_3class: bool) -> GateScore {
+    if is_3class && vals.len() >= 3 {
+        let min_v = std.f32.min(vals[0], std.f32.min(vals[1], vals[2]))
+        let max_v = std.f32.max(vals[0], std.f32.max(vals[1], vals[2]))
+        let sum_v = vals[0] + vals[1] + vals[2]
+        let already_probs = min_v >= -0.001 && max_v <= 1.001 && sum_v >= 0.98 && sum_v <= 1.02
+        let (safe_p, r15_p, r18_p) = if already_probs {
+            (vals[0], vals[1], vals[2])
+        } else {
+            let e0 = std.f32.exp(vals[0] - max_v)
+            let e1 = std.f32.exp(vals[1] - max_v)
+            let e2 = std.f32.exp(vals[2] - max_v)
+            let denom = e0 + e1 + e2
+            (e0 / denom, e1 / denom, e2 / denom)
+        }
+        let risk = std.f32.clamp(1.0 - safe_p, 0.0, 1.0)
+        return GateScore { general: safe_p, sensitive: 0.0, questionable: r15_p, explicit: r18_p, risk }
+    }
     if vals.len() < 4 {
         return GateScore { general: 1.0, sensitive: 0.0, questionable: 0.0, explicit: 0.0, risk: 0.0 }
     }
@@ -11,48 +30,22 @@ pub fn softmax_dbrating(vals: [f32]) -> GateScore {
     let sum_v = vals[0] + vals[1] + vals[2] + vals[3]
     let already_probs = min_v >= -0.001 && max_v <= 1.001 && sum_v >= 0.98 && sum_v <= 1.02
 
-    let general: f32 = if already_probs {
-        vals[0]
+    let (general, sensitive, questionable, explicit) = if already_probs {
+        (vals[0], vals[1], vals[2], vals[3])
     } else {
         let e0 = std.f32.exp(vals[0] - max_v)
         let e1 = std.f32.exp(vals[1] - max_v)
         let e2 = std.f32.exp(vals[2] - max_v)
         let e3 = std.f32.exp(vals[3] - max_v)
-        e0 / (e0 + e1 + e2 + e3)
-    }
-    let sensitive: f32 = if already_probs {
-        vals[1]
-    } else {
-        let e0 = std.f32.exp(vals[0] - max_v)
-        let e1 = std.f32.exp(vals[1] - max_v)
-        let e2 = std.f32.exp(vals[2] - max_v)
-        let e3 = std.f32.exp(vals[3] - max_v)
-        e1 / (e0 + e1 + e2 + e3)
-    }
-    let questionable: f32 = if already_probs {
-        vals[2]
-    } else {
-        let e0 = std.f32.exp(vals[0] - max_v)
-        let e1 = std.f32.exp(vals[1] - max_v)
-        let e2 = std.f32.exp(vals[2] - max_v)
-        let e3 = std.f32.exp(vals[3] - max_v)
-        e2 / (e0 + e1 + e2 + e3)
-    }
-    let explicit: f32 = if already_probs {
-        vals[3]
-    } else {
-        let e0 = std.f32.exp(vals[0] - max_v)
-        let e1 = std.f32.exp(vals[1] - max_v)
-        let e2 = std.f32.exp(vals[2] - max_v)
-        let e3 = std.f32.exp(vals[3] - max_v)
-        e3 / (e0 + e1 + e2 + e3)
+        let denom = e0 + e1 + e2 + e3
+        (e0 / denom, e1 / denom, e2 / denom, e3 / denom)
     }
     let risk = questionable + explicit + 0.25 * sensitive
     GateScore { general, sensitive, questionable, explicit, risk }
 }
 
 priv fn booru_explicit_kind(cls_id: u64, parts: DetectionParts) -> Option<RegionKind> {
-    // deepghs/booru_yolo yolov8s_aa11 labels:
+    // deepghs/booru_yolo & aperveyev/booru_yolo (aa11 / aa24) identical 26-class schema:
     // 0:head, 1:bust(clothed), 2:boob(bare), 3:shld(clothed), 4:sideb(bare),
     // 5:belly, 6:nopan(bare crotch), 7:butt(clothed), 8:ass(bare buttocks),
     // 9:split, 10:sprd(bare crotch spread), 11:vsplt, 12:vsprd(bare crotch spread), 13:hip
@@ -98,7 +91,7 @@ pub fn nms_boxes(move dets: Vec<DetBox>, iou_thresh: f32, same_kind_only: bool) 
     kept
 }
 
-/// Parse YOLOv8/11 `[1, 4+C, N]` output for `booru_s_aa11` explicit anatomy respecting `parts`.
+/// Parse YOLOv8/11 `[1, 4+C, N]` output for `booru` (`aa11` / `aa24`) explicit anatomy respecting `parts`.
 pub fn parse_booru_filtered(
     raw: [f32],
     d1: u64,
@@ -152,23 +145,9 @@ pub fn parse_booru_filtered(
     nms_boxes(move cands, 0.45, true)
 }
 
-pub fn parse_booru_explicit(
-    raw: [f32],
-    d1: u64,
-    d2: u64,
-    scale: f32,
-    dx: f32,
-    dy: f32,
-    img_w: f32,
-    img_h: f32,
-    conf_thresh: f32
-) -> Vec<DetBox> {
-    parse_booru_filtered(raw, d1, d2, scale, dx, dy, img_w, img_h, conf_thresh, DetectionParts {})
-}
-
 /// Optional dark-seinen fallback parser: extracts high-confidence `hip` (class 13 >= 0.70)
 /// or `bust` (class 1 >= 0.45) ONLY when Stage 0 flagged strong explicit probability (`E >= 0.30, risk >= 0.70`)
-/// and standard explicit booru classes returned 0 boxes (e.g. heavy cross-hatched dark manga sex scenes).
+/// and standard explicit booru classes returned 0 boxes.
 pub fn parse_booru_seinen_fallback(
     raw: [f32],
     d1: u64,
@@ -211,6 +190,133 @@ pub fn parse_booru_seinen_fallback(
         }
     }
     nms_boxes(move cands, 0.45, false)
+}
+
+/// Parse `kinkyrvn/nevermore` `det_v2_big_640` output (`[1, 300, 6]` e2e OR `[1, 19, N]` raw YOLO)
+/// for class `4` (`male_breast_exposed`) to veto false-positive shirtless male chests (e.g. Berserk 029.jpg).
+pub fn parse_nevermore_male_chests(
+    raw: [f32],
+    d1: u64,
+    d2: u64,
+    scale: f32,
+    dx: f32,
+    dy: f32,
+    img_w: f32,
+    img_h: f32,
+    conf_thresh: f32
+) -> Vec<Rect> {
+    let out: Vec<Rect> = []
+    let inv_scale = 1.0 / scale
+    // Handle YOLO26 e2e output [1, N, 6] = [x1, y1, x2, y2, score, class_id]
+    if d2 == 6 && d1 > 0 && raw.len() >= d1 * 6 {
+        for i in 0..d1 {
+            let base = i * 6
+            let sc = raw[base + 4]
+            let cls = std.f32.round(raw[base + 5]).to_i64()
+            if sc >= conf_thresh && cls == 4 {
+                let x1 = std.f32.clamp((raw[base] - dx) * inv_scale, 0.0, img_w)
+                let y1 = std.f32.clamp((raw[base + 1] - dy) * inv_scale, 0.0, img_h)
+                let x2 = std.f32.clamp((raw[base + 2] - dx) * inv_scale, 0.0, img_w)
+                let y2 = std.f32.clamp((raw[base + 3] - dy) * inv_scale, 0.0, img_h)
+                if x2 > x1 + 4.0 && y2 > y1 + 4.0 {
+                    out.push(Rect { x1, y1, x2, y2 })
+                }
+            }
+        }
+        return out
+    }
+    // Standard YOLO [1, 4+C, N] or [1, N, 4+C]
+    let channels_first = d1 <= 100 && d2 > d1
+    let n_anchors = if channels_first { d2 } else { d1 }
+    let stride = if channels_first { d1 } else { d2 }
+    if stride <= 8 || n_anchors == 0 { return [] }
+    for a in 0..n_anchors {
+        let sc = if channels_first { raw[(4 + 4) * n_anchors + a] } else { raw[a * stride + 8] }
+        if sc >= conf_thresh {
+            let cx = if channels_first { raw[a] } else { raw[a * stride] }
+            let cy = if channels_first { raw[n_anchors + a] } else { raw[a * stride + 1] }
+            let bw = if channels_first { raw[2 * n_anchors + a] } else { raw[a * stride + 2] }
+            let bh = if channels_first { raw[3 * n_anchors + a] } else { raw[a * stride + 3] }
+            let x1 = std.f32.clamp((cx - bw * 0.5 - dx) * inv_scale, 0.0, img_w)
+            let y1 = std.f32.clamp((cy - bh * 0.5 - dy) * inv_scale, 0.0, img_h)
+            let x2 = std.f32.clamp((cx + bw * 0.5 - dx) * inv_scale, 0.0, img_w)
+            let y2 = std.f32.clamp((cy + bh * 0.5 - dy) * inv_scale, 0.0, img_h)
+            if x2 > x1 + 4.0 && y2 > y1 + 4.0 {
+                out.push(Rect { x1, y1, x2, y2 })
+            }
+        }
+    }
+    out
+}
+
+/// Remove `Breasts` / `SideBoob` detections that overlap a verified `male_breast_exposed` box.
+pub fn apply_male_chest_veto(
+    move explicit: Vec<DetBox>,
+    male_chests: [Rect],
+    iou_thresh: f32
+) -> (Vec<DetBox>, u64) {
+    if male_chests.len() == 0 {
+        return (move explicit, 0u64)
+    }
+    let kept: Vec<DetBox> = []
+    let vetoed: u64 = 0u64
+    for i in 0..explicit.len() {
+        let d = explicit[i]
+        let is_chest = d.kind == .Breasts || d.kind == .SideBoob
+        if is_chest {
+            let hit_male = for j in 0..male_chests.len() {
+                if rect_iou(d.rect, male_chests[j]) >= iou_thresh {
+                    break true
+                }
+            } else {
+                false
+            }
+            if hit_male {
+                vetoed += 1u64
+                continue
+            }
+        }
+        kept.push(d)
+    }
+    (move kept, vetoed)
+}
+
+/// Parse single-class `marco_balloon_v8n_480` (`[1, 5, N]`) speech-bubble detections.
+pub fn parse_marco_balloons(
+    raw: [f32],
+    d1: u64,
+    d2: u64,
+    scale: f32,
+    dx: f32,
+    dy: f32,
+    img_w: f32,
+    img_h: f32,
+    conf_thresh: f32
+) -> Vec<DetBox> {
+    let channels_first = d1 <= 32 && d2 > d1
+    let n_anchors = if channels_first { d2 } else { d1 }
+    let stride = if channels_first { d1 } else { d2 }
+    if stride < 5 || n_anchors == 0 { return [] }
+    let inv_scale = 1.0 / scale
+    let cands: Vec<DetBox> = []
+
+    for a in 0..n_anchors {
+        let sc = if channels_first { raw[4 * n_anchors + a] } else { raw[a * stride + 4] }
+        if sc >= conf_thresh {
+            let cx = if channels_first { raw[a] } else { raw[a * stride] }
+            let cy = if channels_first { raw[n_anchors + a] } else { raw[a * stride + 1] }
+            let bw = if channels_first { raw[2 * n_anchors + a] } else { raw[a * stride + 2] }
+            let bh = if channels_first { raw[3 * n_anchors + a] } else { raw[a * stride + 3] }
+            let x1 = std.f32.clamp((cx - bw * 0.5 - dx) * inv_scale, 0.0, img_w)
+            let y1 = std.f32.clamp((cy - bh * 0.5 - dy) * inv_scale, 0.0, img_h)
+            let x2 = std.f32.clamp((cx + bw * 0.5 - dx) * inv_scale, 0.0, img_w)
+            let y2 = std.f32.clamp((cy + bh * 0.5 - dy) * inv_scale, 0.0, img_h)
+            if x2 > x1 + 4.0 && y2 > y1 + 4.0 {
+                cands.push(DetBox { kind: .Bubble, conf: sc, rect: Rect { x1, y1, x2, y2 } })
+            }
+        }
+    }
+    nms_boxes(move cands, 0.45, true)
 }
 
 /// Parse `deepghs/manga109_yolo` output into Face, Frame, and Text detections.

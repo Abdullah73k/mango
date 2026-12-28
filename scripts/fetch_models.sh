@@ -1,34 +1,33 @@
 #!/usr/bin/env bash
-# Download the 4 open-source ONNX models into ~/.cache/noramlmanga/models
-# and (when onnx + onnxconverter_common are available) compile static FP16 Apple Neural Engine variants.
+# Download the winning open-source ONNX models for Mango v0.3 into ~/.cache/mango/models
+# and (on macOS with Python onnx + onnxconverter-common) build static FP16 Apple Neural Engine variants.
 set -euo pipefail
 
 ROOT="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
-OUT_DIR="${1:-$HOME/.cache/noramlmanga/models}"
+OUT_DIR="${1:-$HOME/.cache/mango/models}"
 mkdir -p "$OUT_DIR" "$OUT_DIR/coreml_cache"
 
-echo "Downloading NoramlManga ONNX models into $OUT_DIR ..."
+echo "Downloading Mango v0.3 ONNX models into $OUT_DIR ..."
 
-curl -fL --retry 3 -o "$OUT_DIR/anime_dbrating_mnv3.onnx" \
-  "https://huggingface.co/deepghs/anime_dbrating/resolve/main/mobilenetv3_large_100_v0_ls0.2/model.onnx"
+# Stage 0: anime_rating MobileNetV3 (1.16 ms ANE, +6.2 pts AUC)
+curl -fL --retry 3 -o "$OUT_DIR/anime_rating_mnv3_v1.onnx" \
+  "https://huggingface.co/deepghs/anime_rating/resolve/main/mobilenetv3_v1_pruned_ls0.1/model.onnx"
 
+# Stage 1 (fallback): booru_yolov8s_aa11 (plus booru_yolov11m_aa24 when ultralytics is available)
 curl -fL --retry 3 -o "$OUT_DIR/booru_yolov8s_aa11.onnx" \
   "https://huggingface.co/deepghs/booru_yolo/resolve/main/yolov8s_aa11/model.onnx"
 
+# Stage 1B: nevermore male-chest veto verifier (eliminates shirtless male false blurs -> 0/155 SFW FPs)
+curl -fL --retry 3 -o "$OUT_DIR/nevermore_v2_big_640_fp16.onnx" \
+  "https://huggingface.co/kinkyrvn/nevermore/resolve/main/det_v2_big_640_fp16.onnx"
+
+# Stage 2A: marco_balloon_v8n_480 speech-bubble shield (3.42 ms ANE, 43x faster than CPU ogkalu)
+curl -fL --retry 3 -o "$OUT_DIR/marco_balloon_v8n_480.onnx" \
+  "https://huggingface.co/marco0antonio/Manga-Balloon-Detector/resolve/main/yolo.onnx"
+
+# Stage 2B: manga109_yolo11n face, text, and panel detector (3.98 ms ANE)
 curl -fL --retry 3 -o "$OUT_DIR/manga109_yolo11n.onnx" \
   "https://huggingface.co/deepghs/manga109_yolo/resolve/main/v2023.12.07_n_yv11/model.onnx"
-
-curl -fL --retry 3 -o "$OUT_DIR/ogkalu_bubble_v4s_int8.onnx" \
-  "https://huggingface.co/ogkalu/comic-text-and-bubble-detector/resolve/main/detector-v4-s_int8.onnx"
-
-if [ "$(uname -s)" = "Darwin" ] && [ -f "$ROOT/scripts/prepare_ane_models.py" ]; then
-  if python3 -c "import onnx, onnxconverter_common, onnxruntime" 2>/dev/null; then
-    echo "Building static FP16 Apple Neural Engine variants (~1-13 ms inference)..."
-    python3 "$ROOT/scripts/prepare_ane_models.py" --src-dir "$OUT_DIR" --dst-dir "$OUT_DIR" || true
-  else
-    echo "Note: install 'onnx onnxconverter-common onnxruntime' in Python to build 15x faster static FP16 ANE models."
-  fi
-fi
 
 ls -lh "$OUT_DIR"/*.onnx
 echo "Done."

@@ -34,6 +34,7 @@
 #include <unistd.h>
 
 #include "shield.h"
+#include "mango_engine.h"
 
 /* ============================================================================
  * Helpers: Main-Thread Dispatch & Wakeup
@@ -153,12 +154,12 @@ uint64_t shield_active_app_bundle_id(char *buf, uint64_t cap) {
     return shield_copy_nsstring_utf8(bid, buf, cap);
 }
 
-static NSString *const kShieldLaunchAgentLabel = @"com.abdullah.noramlmanga";
+static NSString *const kShieldLaunchAgentLabel = @"com.abdullah.mango";
 
 static NSString *shield_launch_agent_plist_path(void) {
     NSString *home = NSHomeDirectory();
     return [home stringByAppendingPathComponent:
-        @"Library/LaunchAgents/com.abdullah.noramlmanga.plist"];
+        @"Library/LaunchAgents/com.abdullah.mango.plist"];
 }
 
 static NSString *shield_resolve_exec_path(const char *override_path) {
@@ -289,6 +290,7 @@ static void shield_action_push(int32_t action) {
                           memory_order_release);
     atomic_store_explicit(&g_action_tail, tail + 1u, memory_order_release);
     shield_post_appkit_wakeup();
+    mango_engine_notify_wake();
 }
 
 int32_t shield_tray_poll_action(void) {
@@ -341,13 +343,13 @@ int32_t shield_tray_poll_action(void) {
     NSStatusBarButton *btn = self.statusItem.button;
     if (btn) {
         NSString *symbolName = @"shield.lefthalf.filled";
-        NSString *desc = @"NoramlManga Shield Off";
+        NSString *desc = @"Mango Shield Off";
         if (paused) {
             symbolName = @"eye.slash";
-            desc = @"NoramlManga Shield Paused";
+            desc = @"Mango Shield Paused";
         } else if (active) {
             symbolName = @"eye.slash.fill";
-            desc = @"NoramlManga Shield Active";
+            desc = @"Mango Shield Active";
         }
 
         NSImage *img = [NSImage imageWithSystemSymbolName:symbolName
@@ -361,18 +363,18 @@ int32_t shield_tray_poll_action(void) {
             btn.image = img;
             btn.title = @"";
         } else {
-            btn.title = active ? @"NM" : @"nm";
+            btn.title = active ? @"MG" : @"mg";
         }
 
         if (paused) {
-            btn.toolTip = @"NoramlManga Shield — Paused";
+            btn.toolTip = @"Mango — Paused";
         } else if (active && regionsCount > 0) {
-            btn.toolTip = [NSString stringWithFormat:@"NoramlManga Shield — Active (%llu shielded)",
+            btn.toolTip = [NSString stringWithFormat:@"Mango — Active (%llu shielded)",
                            (unsigned long long)regionsCount];
         } else if (active) {
-            btn.toolTip = @"NoramlManga Shield — Active";
+            btn.toolTip = @"Mango — Active";
         } else {
-            btn.toolTip = @"NoramlManga Shield — Inactive";
+            btn.toolTip = @"Mango — Inactive";
         }
     }
 
@@ -425,7 +427,7 @@ int32_t shield_tray_init(void) {
                 return;
             }
 
-            NSMenu *menu = [[NSMenu alloc] initWithTitle:@"NoramlManga"];
+            NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Mango"];
             menu.autoenablesItems = NO;
 
             NSMenuItem *summary = [[NSMenuItem alloc] initWithTitle:@"Status: Starting..."
@@ -433,7 +435,7 @@ int32_t shield_tray_init(void) {
                                                       keyEquivalent:@""];
             summary.enabled = NO;
 
-            NSMenuItem *openItem = [[NSMenuItem alloc] initWithTitle:@"Open NoramlManga..."
+            NSMenuItem *openItem = [[NSMenuItem alloc] initWithTitle:@"Open Mango..."
                                                               action:@selector(onOpenWindow:)
                                                        keyEquivalent:@""];
             openItem.target = ctrl;
@@ -448,7 +450,7 @@ int32_t shield_tray_init(void) {
                                                         keyEquivalent:@""];
             pauseItem.target = ctrl;
 
-            NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"Quit NoramlManga"
+            NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"Quit Mango"
                                                               action:@selector(onQuit:)
                                                        keyEquivalent:@""];
             quitItem.target = ctrl;

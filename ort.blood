@@ -1,6 +1,6 @@
 namespace noramlmanga
 
-/// Foreign C shim wrapping ONNX Runtime (`c/ort_shim.c`) with Apple CoreML ANE support,
+/// Foreign C shim wrapping ONNX Runtime (`c/ort_shim.c`) with shared `OrtEnv` and Apple CoreML ANE support,
 /// flat `@ptr` slices, and opaque `u64` session handles so Blood code requires zero `std.Unsafe`.
 pub extern service OrtSys {
     fn open(model_path: std.ffi.CStr, intra_threads: i32) -> u64 = "ort_shim_open";
@@ -43,8 +43,11 @@ pub extern service OrtSys {
 
 @derive(Copy, Show)
 pub struct OrtModels {
-    pub dbrating: u64
+    pub gate: u64
+    pub gate_is_3class: bool
     pub booru: u64
+    pub nevermore: u64
+    pub balloon: u64
     pub manga109: u64
     pub ogkalu: u64
     pub active_mode: i32
@@ -52,11 +55,21 @@ pub struct OrtModels {
 }
 
 pub fn OrtModels.empty() -> OrtModels {
-    OrtModels { dbrating: 0u64, booru: 0u64, manga109: 0u64, ogkalu: 0u64, active_mode: 0i32, using_fp16_ane: false }
+    OrtModels {
+        gate: 0u64,
+        gate_is_3class: true,
+        booru: 0u64,
+        nevermore: 0u64,
+        balloon: 0u64,
+        manga109: 0u64,
+        ogkalu: 0u64,
+        active_mode: 0i32,
+        using_fp16_ane: false
+    }
 }
 
 pub fn OrtModels.is_loaded(m: OrtModels) -> bool {
-    m.dbrating != 0u64 && m.booru != 0u64 && m.manga109 != 0u64
+    m.gate != 0u64 && m.booru != 0u64 && m.manga109 != 0u64
 }
 
 pub fn OrtModels.engine_label(m: OrtModels) -> str {
@@ -68,29 +81,88 @@ pub fn OrtModels.engine_label(m: OrtModels) -> str {
     }
 }
 
-priv fn pick_model_variant(dir: str, fp16_name: str, std_name: str, prefer_fp16: bool) -> (str, bool) needs { std.sys.Fs } {
-    if prefer_fp16 {
-        let p_fp16 = std.path.join(dir, fp16_name)
-        let ok = std.sys.Fs.exists(p_fp16) catch { std.sys.IoError { .. } => false }
+priv fn first_existing(dir: str, candidates: [str]) -> (str, bool) needs { std.sys.Fs } {
+    for i in 0..candidates.len() {
+        let p = std.path.join(dir, candidates[i])
+        let ok = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
         if ok {
-            return (move p_fp16, true)
+            let is_fp16 = candidates[i].contains("static_fp16")
+            return (move p, is_fp16)
         }
     }
-    (std.path.join(dir, std_name), false)
+    ("", false)
 }
 
 pub fn resolve_model_paths(dir: str, prefer_fp16: bool) -> (ModelPaths, bool) needs { std.sys.Fs } {
-    let (dbr, f1) = pick_model_variant(dir, "anime_dbrating_mnv3_static_fp16.onnx", "anime_dbrating_mnv3.onnx", prefer_fp16)
-    let (booru, f2) = pick_model_variant(dir, "booru_yolov8s_aa11_static_fp16.onnx", "booru_yolov8s_aa11.onnx", prefer_fp16)
-    let (m109, f3) = pick_model_variant(dir, "manga109_yolo11n_static_fp16.onnx", "manga109_yolo11n.onnx", prefer_fp16)
-    let og = std.path.join(dir, "ogkalu_bubble_v4s_int8.onnx")
+    let gate_cands: [str; 4] = if prefer_fp16 {
+        [
+            "anime_rating_mnv3_v1_384_static_fp16.onnx",
+            "anime_dbrating_mnv3_static_fp16.onnx",
+            "anime_rating_mnv3_v1.onnx",
+            "anime_dbrating_mnv3.onnx"
+        ]
+    } else {
+        [
+            "anime_rating_mnv3_v1.onnx",
+            "anime_rating_mnv3_v1_384_static_fp16.onnx",
+            "anime_dbrating_mnv3.onnx",
+            "anime_dbrating_mnv3_static_fp16.onnx"
+        ]
+    }
+    let (gate_p, f_gate) = first_existing(dir, gate_cands)
+    let gate_is_3class = gate_p.contains("anime_rating_")
+
+    let booru_cands: [str; 4] = if prefer_fp16 {
+        [
+            "booru_yolov11m_aa24_640_static_fp16.onnx",
+            "booru_yolov8s_aa11_static_fp16.onnx",
+            "booru_yolov11m_aa24.onnx",
+            "booru_yolov8s_aa11.onnx"
+        ]
+    } else {
+        [
+            "booru_yolov11m_aa24_640_static_fp16.onnx",
+            "booru_yolov8s_aa11.onnx",
+            "booru_yolov8s_aa11_static_fp16.onnx",
+            "booru_yolov11m_aa24.onnx"
+        ]
+    }
+    let (booru_p, f_booru) = first_existing(dir, booru_cands)
+
+    let nm_cands: [str; 2] = ["nevermore_v2_big_640_static_fp16.onnx", "nevermore_v2_big_640_fp16.onnx"]
+    let (nm_p, _) = first_existing(dir, nm_cands)
+
+    let bal_cands: [str; 2] = ["marco_balloon_v8n_480_static_fp16.onnx", "marco_balloon_v8n_480.onnx"]
+    let (bal_p, _) = first_existing(dir, bal_cands)
+
+    let m109_cands: [str; 2] = if prefer_fp16 {
+        ["manga109_yolo11n_static_fp16.onnx", "manga109_yolo11n.onnx"]
+    } else {
+        ["manga109_yolo11n.onnx", "manga109_yolo11n_static_fp16.onnx"]
+    }
+    let (m109_p, f_m109) = first_existing(dir, m109_cands)
+
+    let og_cands: [str; 1] = ["ogkalu_bubble_v4s_int8.onnx"]
+    let (og_p, _) = first_existing(dir, og_cands)
+
     (
-        ModelPaths { dbrating: move dbr, booru: move booru, manga109: move m109, ogkalu: move og },
-        f1 && f2 && f3
+        ModelPaths {
+            gate: move gate_p,
+            gate_is_3class,
+            booru: move booru_p,
+            nevermore: move nm_p,
+            balloon: move bal_p,
+            manga109: move m109_p,
+            ogkalu: move og_p
+        },
+        f_gate && f_booru && f_m109
     )
 }
 
 priv fn open_model_file(path: str, threads: i32, compute_mode: i32, cache_dir: str) -> u64 needs { OrtSys } fails { PipelineError } {
+    if path.is_empty() {
+        fail PipelineError.ModelLoad { path: "(missing)" }
+    }
     provide { std.mem.Arena } {
         let cpath = std.ffi.CStr.from_str(path) catch {
             std.Malformed { .. } => fail PipelineError.BadPath { detail: path.clone() }
@@ -110,6 +182,14 @@ priv fn open_model_file(path: str, threads: i32, compute_mode: i32, cache_dir: s
     }
 }
 
+priv fn open_optional_model(path: str, threads: i32, compute_mode: i32, cache_dir: str) -> u64 needs { OrtSys } {
+    if path.is_empty() { return 0u64 }
+    open_model_file(path, threads, compute_mode, cache_dir) catch {
+        PipelineError.ModelLoad { .. } | PipelineError.BadPath { .. } => 0u64
+        PipelineError.Inference { .. } | PipelineError.ImageDecode { .. } | PipelineError.ImageEncode { .. } | PipelineError.Usage { .. } => 0u64
+    }
+}
+
 pub fn load_ort_models_ex(
     dir: str,
     threads: i32,
@@ -120,53 +200,45 @@ pub fn load_ort_models_ex(
     let cache_dir = std.path.join(dir, "coreml_cache")
     let eff_mode = if is_fp16 { compute_mode } else { 0i32 }
 
-    let dbr = open_model_file(paths.dbrating, threads, eff_mode, cache_dir)?
+    let gate = open_model_file(paths.gate, threads, eff_mode, cache_dir)?
     let booru = open_model_file(paths.booru, threads, eff_mode, cache_dir) catch {
-        e => { OrtSys.close(dbr); fail e }
+        e => { OrtSys.close(gate); fail e }
     }
     let m109 = open_model_file(paths.manga109, threads, eff_mode, cache_dir) catch {
-        e => { OrtSys.close(booru); OrtSys.close(dbr); fail e }
+        e => { OrtSys.close(booru); OrtSys.close(gate); fail e }
     }
-    // ogkalu RT-DETR uses asymmetric MaxPool ceil_mode incompatible with CoreML MLProgram; run cleanly on CPU.
-    let og = if paths.ogkalu.is_empty() {
+    let nevermore = open_optional_model(paths.nevermore, threads, eff_mode, cache_dir)
+    let balloon = open_optional_model(paths.balloon, threads, eff_mode, cache_dir)
+    // Only load slow CPU ogkalu if fast ANE marco_balloon is absent
+    let og = if balloon != 0u64 {
         0u64
     } else {
-        open_model_file(paths.ogkalu, threads, 0i32, "") catch {
-            PipelineError.ModelLoad { .. } | PipelineError.BadPath { .. } => 0u64
-            e => { OrtSys.close(m109); OrtSys.close(booru); OrtSys.close(dbr); fail e }
-        }
+        open_optional_model(paths.ogkalu, threads, 0i32, "")
     }
     let active = OrtSys.active_mode(booru)
-    OrtModels { dbrating: dbr, booru, manga109: m109, ogkalu: og, active_mode: active, using_fp16_ane: is_fp16 && active > 0 }
-}
-
-pub fn load_ort_models(paths: ModelPaths, threads: i32) -> OrtModels needs { OrtSys } fails { PipelineError } {
-    let dbr = open_model_file(paths.dbrating, threads, 0i32, "")?
-    let booru = open_model_file(paths.booru, threads, 0i32, "") catch {
-        e => { OrtSys.close(dbr); fail e }
+    OrtModels {
+        gate,
+        gate_is_3class: paths.gate_is_3class,
+        booru,
+        nevermore,
+        balloon,
+        manga109: m109,
+        ogkalu: og,
+        active_mode: active,
+        using_fp16_ane: is_fp16 && active > 0
     }
-    let m109 = open_model_file(paths.manga109, threads, 0i32, "") catch {
-        e => { OrtSys.close(booru); OrtSys.close(dbr); fail e }
-    }
-    let og = if paths.ogkalu.is_empty() {
-        0u64
-    } else {
-        open_model_file(paths.ogkalu, threads, 0i32, "") catch {
-            PipelineError.ModelLoad { .. } | PipelineError.BadPath { .. } => 0u64
-            e => { OrtSys.close(m109); OrtSys.close(booru); OrtSys.close(dbr); fail e }
-        }
-    }
-    OrtModels { dbrating: dbr, booru, manga109: m109, ogkalu: og, active_mode: 0i32, using_fp16_ane: false }
 }
 
 pub fn close_ort_models(m: OrtModels) needs { OrtSys } {
     if m.ogkalu != 0 { OrtSys.close(m.ogkalu) }
+    if m.balloon != 0 { OrtSys.close(m.balloon) }
+    if m.nevermore != 0 { OrtSys.close(m.nevermore) }
     if m.manga109 != 0 { OrtSys.close(m.manga109) }
     if m.booru != 0 { OrtSys.close(m.booru) }
-    if m.dbrating != 0 { OrtSys.close(m.dbrating) }
+    if m.gate != 0 { OrtSys.close(m.gate) }
 }
 
-pub fn infer_gatekeeper(handle: u64, img: image.Image) -> GateScore needs { OrtSys } fails { PipelineError } {
+pub fn infer_gatekeeper(handle: u64, is_3class: bool, img: image.Image) -> GateScore needs { OrtSys } fails { PipelineError } {
     let tensor = prep_imagenet_square(img, 384)
     let in_len = tensor.len()
     let out: Vec<f32> = Vec.filled(16, 0.0f32)
@@ -188,9 +260,9 @@ pub fn infer_gatekeeper(handle: u64, img: image.Image) -> GateScore needs { OrtS
         mut d2
     )
     if rc != 0 {
-        fail PipelineError.Inference { stage: "anime_dbrating", code: rc }
+        fail PipelineError.Inference { stage: "gatekeeper", code: rc }
     }
-    softmax_dbrating(out.view_of()[0..out_len])
+    softmax_gate_rating(out.view_of()[0..out_len], is_3class)
 }
 
 pub struct BooruOutput {
@@ -198,14 +270,15 @@ pub struct BooruOutput {
     pub fallback: Vec<DetBox>
 }
 
-pub fn infer_booru_filtered(
+pub fn infer_booru_from_letterbox(
     handle: u64,
-    img: image.Image,
+    lb: LetterboxTensor,
+    img_w: f32,
+    img_h: f32,
     conf_thresh: f32,
     parts: DetectionParts,
     want_seinen_fallback: bool
 ) -> BooruOutput needs { OrtSys } fails { PipelineError } {
-    let lb = prep_yolo_letterbox(img, 640)
     let in_len = lb.data.len()
     let out: Vec<f32> = Vec.filled(30 * 8400 + 64, 0.0f32)
     let out_cap = out.len()
@@ -226,7 +299,7 @@ pub fn infer_booru_filtered(
         mut d2
     )
     if rc != 0 {
-        fail PipelineError.Inference { stage: "booru_s_aa11", code: rc }
+        fail PipelineError.Inference { stage: "booru_aa24", code: rc }
     }
     let slice = out.view_of()[0..out_len]
     let explicit = parse_booru_filtered(
@@ -236,35 +309,118 @@ pub fn infer_booru_filtered(
         lb.scale,
         lb.dx,
         lb.dy,
-        img.w.to_f32(),
-        img.h.to_f32(),
+        img_w,
+        img_h,
         conf_thresh,
         parts
     )
     let fallback: Vec<DetBox> = if want_seinen_fallback && explicit.len() == 0 {
-        parse_booru_seinen_fallback(
-            slice,
-            d1.to_u64(),
-            d2.to_u64(),
-            lb.scale,
-            lb.dx,
-            lb.dy,
-            img.w.to_f32(),
-            img.h.to_f32()
-        )
+        parse_booru_seinen_fallback(slice, d1.to_u64(), d2.to_u64(), lb.scale, lb.dx, lb.dy, img_w, img_h)
     } else {
         []
     }
     BooruOutput { explicit: move explicit, fallback: move fallback }
 }
 
-pub fn infer_booru(handle: u64, img: image.Image, conf_thresh: f32) -> Vec<DetBox> needs { OrtSys } fails { PipelineError } {
-    let res = infer_booru_filtered(handle, img, conf_thresh, DetectionParts {}, false)?
-    res.explicit
+pub fn infer_booru_filtered(
+    handle: u64,
+    img: image.Image,
+    conf_thresh: f32,
+    parts: DetectionParts,
+    want_seinen_fallback: bool
+) -> BooruOutput needs { OrtSys } fails { PipelineError } {
+    let lb = prep_yolo_letterbox(img, 640)
+    infer_booru_from_letterbox(handle, lb, img.w.to_f32(), img.h.to_f32(), conf_thresh, parts, want_seinen_fallback)?
 }
 
-pub fn infer_manga109(handle: u64, img: image.Image, conf_thresh: f32) -> Vec<DetBox> needs { OrtSys } fails { PipelineError } {
-    let lb = prep_yolo_letterbox(img, 640)
+pub fn infer_nevermore_male_chests(
+    handle: u64,
+    lb: LetterboxTensor,
+    img_w: f32,
+    img_h: f32,
+    conf_thresh: f32
+) -> Vec<Rect> needs { OrtSys } fails { PipelineError } {
+    if handle == 0u64 { return [] }
+    let in_len = lb.data.len()
+    let out: Vec<f32> = Vec.filled(20 * 8400 + 64, 0.0f32)
+    let out_cap = out.len()
+    let out_len: u64 = 0
+    let d0: i64 = 0
+    let d1: i64 = 0
+    let d2: i64 = 0
+    let rc = OrtSys.run_f32(
+        handle,
+        lb.data.view_of(),
+        in_len,
+        1, 3, 640, 640,
+        mut out.view_of_mut(),
+        out_cap,
+        mut out_len,
+        mut d0,
+        mut d1,
+        mut d2
+    )
+    if rc != 0 {
+        fail PipelineError.Inference { stage: "nevermore_veto", code: rc }
+    }
+    parse_nevermore_male_chests(
+        out.view_of()[0..out_len],
+        d1.to_u64(),
+        d2.to_u64(),
+        lb.scale,
+        lb.dx,
+        lb.dy,
+        img_w,
+        img_h,
+        conf_thresh
+    )
+}
+
+pub fn infer_marco_balloons(handle: u64, img: image.Image, conf_thresh: f32) -> Vec<DetBox> needs { OrtSys } fails { PipelineError } {
+    if handle == 0u64 { return [] }
+    let lb = prep_yolo_letterbox(img, 480)
+    let in_len = lb.data.len()
+    let out: Vec<f32> = Vec.filled(6 * 5000 + 64, 0.0f32)
+    let out_cap = out.len()
+    let out_len: u64 = 0
+    let d0: i64 = 0
+    let d1: i64 = 0
+    let d2: i64 = 0
+    let rc = OrtSys.run_f32(
+        handle,
+        lb.data.view_of(),
+        in_len,
+        1, 3, 480, 480,
+        mut out.view_of_mut(),
+        out_cap,
+        mut out_len,
+        mut d0,
+        mut d1,
+        mut d2
+    )
+    if rc != 0 {
+        fail PipelineError.Inference { stage: "marco_balloon_480", code: rc }
+    }
+    parse_marco_balloons(
+        out.view_of()[0..out_len],
+        d1.to_u64(),
+        d2.to_u64(),
+        lb.scale,
+        lb.dx,
+        lb.dy,
+        img.w.to_f32(),
+        img.h.to_f32(),
+        conf_thresh
+    )
+}
+
+pub fn infer_manga109_from_letterbox(
+    handle: u64,
+    lb: LetterboxTensor,
+    img_w: f32,
+    img_h: f32,
+    conf_thresh: f32
+) -> Vec<DetBox> needs { OrtSys } fails { PipelineError } {
     let in_len = lb.data.len()
     let out: Vec<f32> = Vec.filled(8 * 8400 + 64, 0.0f32)
     let out_cap = out.len()
@@ -294,8 +450,8 @@ pub fn infer_manga109(handle: u64, img: image.Image, conf_thresh: f32) -> Vec<De
         lb.scale,
         lb.dx,
         lb.dy,
-        img.w.to_f32(),
-        img.h.to_f32(),
+        img_w,
+        img_h,
         conf_thresh
     )
 }

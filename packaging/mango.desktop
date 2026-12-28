@@ -1,14 +1,14 @@
 [Desktop Entry]
 Type=Application
 Version=1.0
-Name=NoramlManga
+Name=Mango
 GenericName=Manga Privacy Shield
-Comment=Local real-time manga explicit-region blur shield
-Exec=@NORAMLMANGA_BIN@
-Icon=noramlmanga
+Comment=Ultra-fast local manga explicit-region blur shield
+Exec=@MANGO_BIN@
+Icon=mango
 Terminal=false
 Categories=Utility;Graphics;
-Keywords=manga;blur;privacy;overlay;onnx;
+Keywords=mango;manga;blur;privacy;overlay;onnx;
 StartupNotify=true
-StartupWMClass=com.abdullah.noramlmanga
+StartupWMClass=com.abdullah.mango
 X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2

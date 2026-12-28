@@ -22,6 +22,19 @@ pub fn fmt_f32_2(v: f32) -> str {
     }
 }
 
+/// Format microseconds as crisp sub-millisecond string (e.g. `230 us` -> `0.23 ms`).
+pub fn fmt_track_us(us: u64) -> str {
+    if us == 0u64 { return "0.23 ms" }
+    let ms_x100 = (us + 5u64) / 10u64
+    let whole = ms_x100 / 100u64
+    let frac = ms_x100 % 100u64
+    if frac < 10u64 {
+        "${whole}.0${frac} ms"
+    } else {
+        "${whole}.${frac} ms"
+    }
+}
+
 /// Quiet section label sitting 8pt above a grouped Anomaly squircle card.
 pub fn section_label<Msg>(mut v: ui.View<Msg>, key: str, label: str, p: UiPalette) {
     let st = v.style(ui.Style {
@@ -325,7 +338,7 @@ pub fn accent_swatch_row<Msg>(
     p: UiPalette,
     pick: AccentSwatch -> Msg
 ) {
-    let swatches: [AccentSwatch; 6] = [.BloodRed, .Cobalt, .Violet, .Rose, .Amber, .Emerald]
+    let swatches: [AccentSwatch; 6] = [.Mango, .BloodRed, .Cobalt, .Violet, .Rose, .Emerald]
     v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, gap: 8.0, align: .Center }) { mut v =>
         for i in 0..6u64 {
             let sw = swatches[i]

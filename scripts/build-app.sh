@@ -1,23 +1,23 @@
 #!/usr/bin/env bash
-# Build self-contained NoramlManga.app for macOS (Apple Silicon / Intel).
+# Build self-contained Mango.app for macOS (Apple Silicon / Intel).
 # Usage:
 #   scripts/build-app.sh [--install] [--open] [--bundle-models] [--skip-build] [--agent-only]
 #
 # Environment overrides:
-#   NORAMLMANGA_SIGN_IDENTITY   Codesign identity (default: auto-detected Apple Development cert, else "-" ad-hoc)
-#   NORAMLMANGA_VERSION         CFBundleShortVersionString (default: parsed from package.blood)
-#   NORAMLMANGA_BUILD_NUMBER    CFBundleVersion (default: git rev-list --count HEAD)
-#   NORAMLMANGA_MODELS          Models dir when --bundle-models is passed
+#   MANGO_SIGN_IDENTITY     Codesign identity (default: "-" ad-hoc, zero Keychain popups)
+#   MANGO_VERSION           CFBundleShortVersionString (default: parsed from package.blood)
+#   MANGO_BUILD_NUMBER      CFBundleVersion (default: git rev-list --count HEAD)
+#   MANGO_MODELS            Models dir when --bundle-models is passed
 set -euo pipefail
 
 ROOT="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
-APP_NAME="NoramlManga"
-BUNDLE_ID="com.abdullah.noramlmanga"
-EXEC_NAME="noramlmanga"
+APP_NAME="Mango"
+BUNDLE_ID="com.abdullah.mango"
+EXEC_NAME="mango"
 
 # Default to ad-hoc signing ("-") for instant, zero-prompt local builds.
-# Set NORAMLMANGA_SIGN_IDENTITY="Apple Development: ..." to opt into Keychain signing manually.
-IDENTITY="${NORAMLMANGA_SIGN_IDENTITY:--}"
+# Set MANGO_SIGN_IDENTITY="Apple Development: ..." to opt into Keychain signing manually.
+IDENTITY="${MANGO_SIGN_IDENTITY:--}"
 
 DO_INSTALL=0
 DO_OPEN=0
@@ -45,9 +45,9 @@ while [ $# -gt 0 ]; do
 done
 
 export PATH="$HOME/.blood/bin:$PATH"
-VERSION="${NORAMLMANGA_VERSION:-$(awk -F'"' '/^[[:space:]]*version:/ { print $2; exit }' "$ROOT/package.blood")}"
-VERSION="${VERSION:-0.2.0}"
-BUILD_NUMBER="${NORAMLMANGA_BUILD_NUMBER:-$(git -C "$ROOT" rev-list --count HEAD 2>/dev/null || echo 1)}"
+VERSION="${MANGO_VERSION:-$(awk -F'"' '/^[[:space:]]*version:/ { print $2; exit }' "$ROOT/package.blood")}"
+VERSION="${VERSION:-0.3.0}"
+BUILD_NUMBER="${MANGO_BUILD_NUMBER:-$(git -C "$ROOT" rev-list --count HEAD 2>/dev/null || echo 1)}"
 LSUI_VAL="false"
 [ "$AGENT_ONLY" = 1 ] && LSUI_VAL="true"
 
@@ -70,15 +70,10 @@ else
   [ -x "$BUILT_BIN" ] || { echo "error: $BUILT_BIN not found" >&2; exit 1; }
 fi
 
-# 2. Ensure AppIcon.icns & menu bar icons exist
+# 2. Ensure AppIcon.icns exists
 if [ ! -f "$ROOT/assets/AppIcon.icns" ]; then
-  if [ -f "$ROOT/scripts/generate-icon.py" ]; then
-    echo "==> Generating AppIcon.icns and menu bar icons..."
-    python3 "$ROOT/scripts/generate-icon.py" "$ROOT/assets"
-  else
-    echo "error: missing $ROOT/assets/AppIcon.icns" >&2
-    exit 1
-  fi
+  echo "error: missing $ROOT/assets/AppIcon.icns" >&2
+  exit 1
 fi
 
 # 3. Assemble .app directory structure
@@ -98,7 +93,7 @@ done
 [ -f "$ROOT/LICENSE" ] && cp "$ROOT/LICENSE" "$BUNDLE/Contents/Resources/LICENSE"
 
 if [ "$BUNDLE_MODELS" = 1 ]; then
-  MODELS_SRC="${NORAMLMANGA_MODELS:-$HOME/.cache/noramlmanga/models}"
+  MODELS_SRC="${MANGO_MODELS:-$HOME/.cache/mango/models}"
   if [ ! -d "$MODELS_SRC" ]; then
     echo "==> Fetching ONNX models into $MODELS_SRC..."
     "$ROOT/scripts/fetch_models.sh" "$MODELS_SRC"
@@ -129,7 +124,7 @@ cat > "$BUNDLE/Contents/Info.plist" <<PLIST
   <key>LSUIElement</key><${LSUI_VAL}/>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
-  <key>NSScreenCaptureUsageDescription</key><string>NoramlManga captures screen frames locally to detect and blur explicit manga regions in real time. All AI inference runs 100% on-device; frames never leave your Mac.</string>
+  <key>NSScreenCaptureUsageDescription</key><string>Mango captures screen frames locally to detect and blur explicit manga regions in real time. All AI inference runs 100% on-device; frames never leave your Mac.</string>
 </dict>
 </plist>
 PLIST
@@ -241,23 +236,14 @@ sign_bundle() {
 }
 
 echo "==> Signing $APP_NAME.app (identity: $IDENTITY)..."
-if ! sign_bundle "$IDENTITY"; then
-  if [ "$IDENTITY" != "-" ]; then
-    echo "    warning: Apple Development signing failed (keychain locked?); falling back to ad-hoc '-'" >&2
-    IDENTITY="-"
-    sign_bundle "-"
-  else
-    exit 1
-  fi
-fi
-
+sign_bundle "$IDENTITY"
 codesign --verify --deep --strict --verbose=2 "$BUNDLE"
 echo "==> Built: $BUNDLE ($(du -sh "$BUNDLE" | awk '{print $1}'))"
 
 # 7. Optional --install -> atomic swap into /Applications (or ~/Applications if not writable) + CLI symlink
 if [ "$DO_INSTALL" = 1 ]; then
-  if [ -n "${NORAMLMANGA_INSTALL_DIR:-}" ]; then
-    INSTALL_DIR="$NORAMLMANGA_INSTALL_DIR"
+  if [ -n "${MANGO_INSTALL_DIR:-}" ]; then
+    INSTALL_DIR="$MANGO_INSTALL_DIR"
   elif [ -w "/Applications" ]; then
     INSTALL_DIR="/Applications"
   else

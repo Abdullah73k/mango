@@ -23,20 +23,20 @@ pub struct UiPalette {
 pub fn accent_color_for(swatch: AccentSwatch, dark: bool) -> ui.Color {
     let hex: u32 = if dark {
         match swatch {
+            .Mango    => 0xf59e0bu32
             .BloodRed => 0xe8605bu32
             .Cobalt   => 0x3b82f6u32
             .Violet   => 0x9b6bffu32
             .Rose     => 0xf45b96u32
-            .Amber    => 0xf59e0bu32
             .Emerald  => 0x34c77bu32
         }
     } else {
         match swatch {
+            .Mango    => 0xd97706u32
             .BloodRed => 0xc52b30u32
             .Cobalt   => 0x2563ebu32
             .Violet   => 0x7c3aedu32
             .Rose     => 0xdb2777u32
-            .Amber    => 0xd97706u32
             .Emerald  => 0x16a34au32
         }
     }
@@ -46,6 +46,11 @@ pub fn accent_color_for(swatch: AccentSwatch, dark: bool) -> ui.Color {
 pub fn ui_palette(theme: ThemeMode, swatch: AccentSwatch) -> UiPalette {
     let dark = theme == .Dark
     let accent = accent_color_for(swatch, dark)
+    let on_accent = if dark && swatch == .Mango {
+        ui.Color.from_rgb(0x111317u32, 1.0)
+    } else {
+        ui.Color.from_rgb(0xffffffu32, 1.0)
+    }
     if dark {
         UiPalette {
             dark: true,
@@ -63,7 +68,7 @@ pub fn ui_palette(theme: ThemeMode, swatch: AccentSwatch) -> UiPalette {
             ok: ui.Color.from_rgb(0x7ccd8eu32, 1.0),
             warn: ui.Color.from_rgb(0xe0ae57u32, 1.0),
             danger: ui.Color.from_rgb(0xfb9890u32, 1.0),
-            on_accent: ui.Color.from_rgb(0xffffffu32, 1.0)
+            on_accent
         }
     } else {
         UiPalette {
@@ -82,7 +87,7 @@ pub fn ui_palette(theme: ThemeMode, swatch: AccentSwatch) -> UiPalette {
             ok: ui.Color.from_rgb(0x206b38u32, 1.0),
             warn: ui.Color.from_rgb(0x9a6204u32, 1.0),
             danger: ui.Color.from_rgb(0xb83530u32, 1.0),
-            on_accent: ui.Color.from_rgb(0xffffffu32, 1.0)
+            on_accent
         }
     }
 }

@@ -1,5 +1,5 @@
 [Unit]
-Description=NoramlManga local manga explicit-region privacy shield
+Description=Mango local manga explicit-region privacy shield
 PartOf=graphical-session.target
 After=graphical-session.target
 StartLimitIntervalSec=60
@@ -7,7 +7,7 @@ StartLimitBurst=5
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/noramlmanga
+ExecStart=%h/.local/bin/mango
 Environment=XDG_CONFIG_HOME=%h/.config
 Environment=XDG_CACHE_HOME=%h/.cache
 Restart=on-failure

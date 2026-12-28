@@ -64,11 +64,12 @@ pub struct GateScore {
 @derive(Copy, Show)
 pub struct BlurConfig {
     pub gate_thresh: f32 = 0.35
-    pub det_thresh: f32 = 0.50
-    pub panel_det_thresh: f32 = 0.48
-    pub bubble_thresh: f32 = 0.40
+    pub det_thresh: f32 = 0.45
+    pub panel_det_thresh: f32 = 0.34
+    pub bubble_thresh: f32 = 0.35
     pub force_detect: bool = false
     pub deep_panel_scan: bool = true
+    pub male_chest_veto: bool = true
     pub strict_seinen_fallback: bool = false
     pub fast_live: bool = false
     pub parts: DetectionParts = DetectionParts {}
@@ -78,7 +79,7 @@ pub struct BlurConfig {
     pub style: BlurStyle = .Gaussian
     pub blur_radius: u32 = 22
     pub feather_px: u32 = 12
-    pub padding_px: i32 = 8
+    pub padding_px: i32 = 4
     pub mosaic_block_size: u32 = 16
     pub dim_opacity: f32 = 0.80
     pub debug_boxes: bool = false
@@ -86,8 +87,11 @@ pub struct BlurConfig {
 }
 
 pub struct ModelPaths {
-    pub dbrating: str
+    pub gate: str
+    pub gate_is_3class: bool
     pub booru: str
+    pub nevermore: str
+    pub balloon: str
     pub manga109: str
     pub ogkalu: str
 }
@@ -100,6 +104,7 @@ pub struct PageReport {
     pub gate_explicit: f32
     pub gate_passed: bool
     pub explicit_count: u64
+    pub vetoed_count: u64
     pub bubble_shields: u64
     pub text_shields: u64
     pub face_shields: u64
