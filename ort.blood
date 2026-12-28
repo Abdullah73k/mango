@@ -1,9 +1,16 @@
 namespace noramlmanga
 
-/// Foreign C shim wrapping ONNX Runtime (`c/ort_shim.c`), using flat `@ptr` slices and
-/// opaque `u64` session handles so Blood code requires zero `std.Unsafe`.
+/// Foreign C shim wrapping ONNX Runtime (`c/ort_shim.c`) with Apple CoreML ANE support,
+/// flat `@ptr` slices, and opaque `u64` session handles so Blood code requires zero `std.Unsafe`.
 pub extern service OrtSys {
     fn open(model_path: std.ffi.CStr, intra_threads: i32) -> u64 = "ort_shim_open";
+    fn open_ex(
+        model_path: std.ffi.CStr,
+        intra_threads: i32,
+        compute_mode: i32,
+        cache_dir: Option<std.ffi.CStr>
+    ) -> u64 = "ort_shim_open_ex";
+    fn active_mode(handle: u64) -> i32 = "ort_shim_active_mode";
     fn close(handle: u64) -> () = "ort_shim_close";
     fn run_f32(
         handle: u64,
@@ -34,20 +41,68 @@ pub extern service OrtSys {
     ) -> i32 = "ort_shim_run_ogkalu";
 }
 
-@derive(Copy)
+@derive(Copy, Show)
 pub struct OrtModels {
     pub dbrating: u64
     pub booru: u64
     pub manga109: u64
     pub ogkalu: u64
+    pub active_mode: i32
+    pub using_fp16_ane: bool
 }
 
-priv fn open_model_file(path: str, threads: i32) -> u64 needs { OrtSys } fails { PipelineError } {
+pub fn OrtModels.empty() -> OrtModels {
+    OrtModels { dbrating: 0u64, booru: 0u64, manga109: 0u64, ogkalu: 0u64, active_mode: 0i32, using_fp16_ane: false }
+}
+
+pub fn OrtModels.is_loaded(m: OrtModels) -> bool {
+    m.dbrating != 0u64 && m.booru != 0u64 && m.manga109 != 0u64
+}
+
+pub fn OrtModels.engine_label(m: OrtModels) -> str {
+    if !m.is_loaded() { return "Not Loaded" }
+    match m.active_mode {
+        1i32 => if m.using_fp16_ane { "Apple Neural Engine (FP16)" } else { "CoreML ANE" }
+        2i32 => if m.using_fp16_ane { "CoreML All (FP16)" } else { "CoreML All" }
+        _ => "CPU (ONNX Runtime)"
+    }
+}
+
+priv fn pick_model_variant(dir: str, fp16_name: str, std_name: str, prefer_fp16: bool) -> (str, bool) needs { std.sys.Fs } {
+    if prefer_fp16 {
+        let p_fp16 = std.path.join(dir, fp16_name)
+        let ok = std.sys.Fs.exists(p_fp16) catch { std.sys.IoError { .. } => false }
+        if ok {
+            return (move p_fp16, true)
+        }
+    }
+    (std.path.join(dir, std_name), false)
+}
+
+pub fn resolve_model_paths(dir: str, prefer_fp16: bool) -> (ModelPaths, bool) needs { std.sys.Fs } {
+    let (dbr, f1) = pick_model_variant(dir, "anime_dbrating_mnv3_static_fp16.onnx", "anime_dbrating_mnv3.onnx", prefer_fp16)
+    let (booru, f2) = pick_model_variant(dir, "booru_yolov8s_aa11_static_fp16.onnx", "booru_yolov8s_aa11.onnx", prefer_fp16)
+    let (m109, f3) = pick_model_variant(dir, "manga109_yolo11n_static_fp16.onnx", "manga109_yolo11n.onnx", prefer_fp16)
+    let og = std.path.join(dir, "ogkalu_bubble_v4s_int8.onnx")
+    (
+        ModelPaths { dbrating: move dbr, booru: move booru, manga109: move m109, ogkalu: move og },
+        f1 && f2 && f3
+    )
+}
+
+priv fn open_model_file(path: str, threads: i32, compute_mode: i32, cache_dir: str) -> u64 needs { OrtSys } fails { PipelineError } {
     provide { std.mem.Arena } {
         let cpath = std.ffi.CStr.from_str(path) catch {
             std.Malformed { .. } => fail PipelineError.BadPath { detail: path.clone() }
         }
-        let h = OrtSys.open(cpath, threads)
+        let h = if compute_mode > 0 && !cache_dir.is_empty() {
+            let ccache = std.ffi.CStr.from_str(cache_dir) catch {
+                std.Malformed { .. } => fail PipelineError.BadPath { detail: cache_dir.clone() }
+            }
+            OrtSys.open_ex(cpath, threads, compute_mode, .Some(ccache))
+        } else {
+            OrtSys.open_ex(cpath, threads, compute_mode, .None)
+        }
         if h == 0 {
             fail PipelineError.ModelLoad { path: path.clone() }
         }
@@ -55,23 +110,53 @@ priv fn open_model_file(path: str, threads: i32) -> u64 needs { OrtSys } fails {
     }
 }
 
-pub fn load_ort_models(paths: ModelPaths, threads: i32) -> OrtModels needs { OrtSys } fails { PipelineError } {
-    let dbr = open_model_file(paths.dbrating, threads)?
-    let booru = open_model_file(paths.booru, threads) catch {
+pub fn load_ort_models_ex(
+    dir: str,
+    threads: i32,
+    compute_mode: i32
+) -> OrtModels needs { OrtSys, std.sys.Fs } fails { PipelineError } {
+    let prefer_fp16 = compute_mode > 0
+    let (paths, is_fp16) = resolve_model_paths(dir, prefer_fp16)
+    let cache_dir = std.path.join(dir, "coreml_cache")
+    let eff_mode = if is_fp16 { compute_mode } else { 0i32 }
+
+    let dbr = open_model_file(paths.dbrating, threads, eff_mode, cache_dir)?
+    let booru = open_model_file(paths.booru, threads, eff_mode, cache_dir) catch {
         e => { OrtSys.close(dbr); fail e }
     }
-    let m109 = open_model_file(paths.manga109, threads) catch {
+    let m109 = open_model_file(paths.manga109, threads, eff_mode, cache_dir) catch {
+        e => { OrtSys.close(booru); OrtSys.close(dbr); fail e }
+    }
+    // ogkalu RT-DETR uses asymmetric MaxPool ceil_mode incompatible with CoreML MLProgram; run cleanly on CPU.
+    let og = if paths.ogkalu.is_empty() {
+        0u64
+    } else {
+        open_model_file(paths.ogkalu, threads, 0i32, "") catch {
+            PipelineError.ModelLoad { .. } | PipelineError.BadPath { .. } => 0u64
+            e => { OrtSys.close(m109); OrtSys.close(booru); OrtSys.close(dbr); fail e }
+        }
+    }
+    let active = OrtSys.active_mode(booru)
+    OrtModels { dbrating: dbr, booru, manga109: m109, ogkalu: og, active_mode: active, using_fp16_ane: is_fp16 && active > 0 }
+}
+
+pub fn load_ort_models(paths: ModelPaths, threads: i32) -> OrtModels needs { OrtSys } fails { PipelineError } {
+    let dbr = open_model_file(paths.dbrating, threads, 0i32, "")?
+    let booru = open_model_file(paths.booru, threads, 0i32, "") catch {
+        e => { OrtSys.close(dbr); fail e }
+    }
+    let m109 = open_model_file(paths.manga109, threads, 0i32, "") catch {
         e => { OrtSys.close(booru); OrtSys.close(dbr); fail e }
     }
     let og = if paths.ogkalu.is_empty() {
         0u64
     } else {
-        open_model_file(paths.ogkalu, threads) catch {
+        open_model_file(paths.ogkalu, threads, 0i32, "") catch {
             PipelineError.ModelLoad { .. } | PipelineError.BadPath { .. } => 0u64
             e => { OrtSys.close(m109); OrtSys.close(booru); OrtSys.close(dbr); fail e }
         }
     }
-    OrtModels { dbrating: dbr, booru, manga109: m109, ogkalu: og }
+    OrtModels { dbrating: dbr, booru, manga109: m109, ogkalu: og, active_mode: 0i32, using_fp16_ane: false }
 }
 
 pub fn close_ort_models(m: OrtModels) needs { OrtSys } {
@@ -108,7 +193,18 @@ pub fn infer_gatekeeper(handle: u64, img: image.Image) -> GateScore needs { OrtS
     softmax_dbrating(out.view_of()[0..out_len])
 }
 
-pub fn infer_booru(handle: u64, img: image.Image, conf_thresh: f32) -> Vec<DetBox> needs { OrtSys } fails { PipelineError } {
+pub struct BooruOutput {
+    pub explicit: Vec<DetBox>
+    pub fallback: Vec<DetBox>
+}
+
+pub fn infer_booru_filtered(
+    handle: u64,
+    img: image.Image,
+    conf_thresh: f32,
+    parts: DetectionParts,
+    want_seinen_fallback: bool
+) -> BooruOutput needs { OrtSys } fails { PipelineError } {
     let lb = prep_yolo_letterbox(img, 640)
     let in_len = lb.data.len()
     let out: Vec<f32> = Vec.filled(30 * 8400 + 64, 0.0f32)
@@ -132,8 +228,9 @@ pub fn infer_booru(handle: u64, img: image.Image, conf_thresh: f32) -> Vec<DetBo
     if rc != 0 {
         fail PipelineError.Inference { stage: "booru_s_aa11", code: rc }
     }
-    parse_booru_explicit(
-        out.view_of()[0..out_len],
+    let slice = out.view_of()[0..out_len]
+    let explicit = parse_booru_filtered(
+        slice,
         d1.to_u64(),
         d2.to_u64(),
         lb.scale,
@@ -141,8 +238,29 @@ pub fn infer_booru(handle: u64, img: image.Image, conf_thresh: f32) -> Vec<DetBo
         lb.dy,
         img.w.to_f32(),
         img.h.to_f32(),
-        conf_thresh
+        conf_thresh,
+        parts
     )
+    let fallback: Vec<DetBox> = if want_seinen_fallback && explicit.len() == 0 {
+        parse_booru_seinen_fallback(
+            slice,
+            d1.to_u64(),
+            d2.to_u64(),
+            lb.scale,
+            lb.dx,
+            lb.dy,
+            img.w.to_f32(),
+            img.h.to_f32()
+        )
+    } else {
+        []
+    }
+    BooruOutput { explicit: move explicit, fallback: move fallback }
+}
+
+pub fn infer_booru(handle: u64, img: image.Image, conf_thresh: f32) -> Vec<DetBox> needs { OrtSys } fails { PipelineError } {
+    let res = infer_booru_filtered(handle, img, conf_thresh, DetectionParts {}, false)?
+    res.explicit
 }
 
 pub fn infer_manga109(handle: u64, img: image.Image, conf_thresh: f32) -> Vec<DetBox> needs { OrtSys } fails { PipelineError } {

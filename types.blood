@@ -6,6 +6,7 @@ pub enum RegionKind {
     SideBoob
     Buttocks
     Crotch
+    FallbackBody
     Bubble
     Text
     Face
@@ -62,12 +63,25 @@ pub struct GateScore {
 
 @derive(Copy, Show)
 pub struct BlurConfig {
-    pub gate_thresh: f32 = 0.45
+    pub gate_thresh: f32 = 0.35
     pub det_thresh: f32 = 0.50
-    pub panel_det_thresh: f32 = 0.46
+    pub panel_det_thresh: f32 = 0.48
     pub bubble_thresh: f32 = 0.40
     pub force_detect: bool = false
+    pub deep_panel_scan: bool = true
+    pub strict_seinen_fallback: bool = false
+    pub fast_live: bool = false
+    pub parts: DetectionParts = DetectionParts {}
+    pub protect_bubbles: bool = true
+    pub protect_text: bool = true
+    pub protect_faces: bool = true
+    pub style: BlurStyle = .Gaussian
     pub blur_radius: u32 = 22
+    pub feather_px: u32 = 12
+    pub padding_px: i32 = 8
+    pub mosaic_block_size: u32 = 16
+    pub dim_opacity: f32 = 0.80
+    pub debug_boxes: bool = false
     pub jpeg_quality: u32 = 90
 }
 
@@ -83,6 +97,7 @@ pub struct PageReport {
     pub width: u32
     pub height: u32
     pub gate_risk: f32
+    pub gate_explicit: f32
     pub gate_passed: bool
     pub explicit_count: u64
     pub bubble_shields: u64

@@ -1,21 +1,39 @@
 Package {
     name: "noramlmanga"
-    version: "0.1.0"
+    version: "0.2.0"
     toolchain: "0.0.25"
     entry: "noramlmanga.main"
     deps: [
         Dep { name: "image", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "motion", source: .Blood }
     ]
     ffi: Ffi {
-        symbols: ["ort_shim_*"]
+        symbols: ["ort_shim_*", "shield_*"]
         common: Link {
             c_sources: ["c/ort_shim.c"]
             include_dirs: ["c"]
         }
         macos: Link {
-            c_flags: ["-std=c17", "-O2", "-I/opt/homebrew/include"]
+            c_sources: ["c/shield_macos.m"]
+            c_flags: ["-std=c17", "-O2", "-fobjc-arc", "-I/opt/homebrew/include"]
             libs: ["onnxruntime"]
+            frameworks: [
+                "AppKit",
+                "CoreGraphics",
+                "ScreenCaptureKit",
+                "CoreImage",
+                "QuartzCore",
+                "Foundation"
+            ]
             ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"]
+        }
+        linux: Link {
+            c_sources: ["c/shield_linux.c"]
+            c_flags: ["-std=c17", "-O2"]
         }
     }
 }

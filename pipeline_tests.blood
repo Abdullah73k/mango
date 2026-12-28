@@ -35,7 +35,6 @@ test "nms keeps separate breasts and crotch without merging across torso" {
 }
 
 test "selective blur blurs explicit region while preserving speech bubble and torso gap" {
-    // 120x160 checkerboard pattern so blur measurably lowers local contrast
     let w: u32 = 120
     let h: u32 = 160
     let px: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4, 255u8)
@@ -54,24 +53,78 @@ test "selective blur blurs explicit region while preserving speech bubble and to
         DetBox { kind: .Breasts, conf: 0.90, rect: Rect { x1: 20.0, y1: 20.0, x2: 90.0, y2: 65.0 } },
         DetBox { kind: .Crotch, conf: 0.90, rect: Rect { x1: 20.0, y1: 110.0, x2: 90.0, y2: 150.0 } }
     ]
-    // Speech bubble overlapping right side of the breasts box
     let shields: Vec<DetBox> = [
         DetBox { kind: .Bubble, conf: 0.97, rect: Rect { x1: 60.0, y1: 20.0, x2: 110.0, y2: 65.0 } }
     ]
 
-    let out = apply_selective_blur(img, explicit.view_of(), shields.view_of(), 8)
-
-    // 1. Center of unshielded breasts (40, 42) must be smoothed toward mid-gray (~127)
+    let base_cfg = BlurConfig { blur_radius: 8u32, padding_px: 0i32, feather_px: 12u32, style: .Gaussian, debug_boxes: false }
+    let out = apply_styled_censor(img, explicit.view_of(), shields.view_of(), base_cfg)
     let breast_px = out.pixels[(42u64 * 120 + 40) * 4]
     assert breast_px > 60 && breast_px < 195
+    assert out.pixels[(88u64 * 120 + 50) * 4] == img.pixels[(88u64 * 120 + 50) * 4]
+    assert out.pixels[(42u64 * 120 + 85) * 4] == img.pixels[(42u64 * 120 + 85) * 4]
 
-    // 2. Torso gap between breasts and crotch (50, 88) must stay crisp original (0 or 255)
-    let torso_orig = img.pixels[(88u64 * 120 + 50) * 4]
-    let torso_out = out.pixels[(88u64 * 120 + 50) * 4]
-    assert torso_out == torso_orig
+    // Verify all 4 visual styles execute cleanly and preserve speech bubble shield
+    let styles: [BlurStyle; 4] = [.Gaussian, .FrostedSteam, .PixelMosaic, .SoftDim]
+    for i in 0..4u64 {
+        let cfg = BlurConfig { style: styles[i], blur_radius: 8u32, mosaic_block_size: 8u32 }
+        let styled = apply_styled_censor(img, explicit.view_of(), shields.view_of(), cfg)
+        assert styled.pixels[(42u64 * 120 + 85) * 4] == img.pixels[(42u64 * 120 + 85) * 4]
+    }
+}
 
-    // 3. Center of overlapping speech bubble (85, 42) must stay crisp original
-    let bubble_orig = img.pixels[(42u64 * 120 + 85) * 4]
-    let bubble_out = out.pixels[(42u64 * 120 + 85) * 4]
-    assert bubble_out == bubble_orig
+test "AppConfig JSON roundtrip and sanitize bounds" {
+    let cfg = default_app_config()
+    cfg.detection.gate_thresh = 0.01
+    cfg.blur.radius = 999u32
+    cfg.appearance.accent = .Violet
+    cfg.blur.style = .FrostedSteam
+    let clean = sanitize_app_config(move cfg)
+    assert clean.detection.gate_thresh >= 0.10
+    assert clean.blur.radius <= 48u32
+    let encoded = std.json.encode<AppConfig>(clean)
+    let decoded = std.json.decode<AppConfig>(encoded) catch {
+        std.json.Bad { .. } => { assert false; default_app_config() }
+    }
+    assert decoded.appearance.accent == .Violet
+    assert decoded.blur.style == .FrostedSteam
+}
+
+test "frame_coarse_hash detects pixel changes and stays stable on identical frames" {
+    let a: Vec<u8> = Vec.filled(64u64 * 64u64 * 4u64, 180u8)
+    let b = a.clone()
+    let ha = frame_coarse_hash(a.view_of(), 64u32, 64u32)
+    let hb = frame_coarse_hash(b.view_of(), 64u32, 64u32)
+    assert ha == hb && ha != 0u64
+    b[(32u64 * 64u64 + 32u64) * 4u64] = 0u8
+    b[(32u64 * 64u64 + 32u64) * 4u64 + 1u64] = 0u8
+    b[(32u64 * 64u64 + 32u64) * 4u64 + 2u64] = 0u8
+    let hc = frame_coarse_hash(b.view_of(), 64u32, 64u32)
+    assert hc != ha
+}
+
+test "headless UI renders all 6 tabs with zero strict layout lint findings" {
+    provide { ui.WindowHost } {
+        let win = ui.Window.open(860.0, 620.0, "LintTest", .Dark, .Headless { scale: .Retina2x })
+        assert win.is_open()
+        defer win.close()
+        let scene = ui.Scene.open<AppMsg>(2048u64, 860.0, 620.0)
+        scene.prefer(.Instant)
+        let s = UiAppState {
+            cfg: default_app_config(),
+            models: OrtModels.empty(),
+            screen_permission: false,
+            qa_instant_motion: true,
+            active_app_name: "Brave Browser"
+        }
+        let tabs: [NavTab; 6] = [.LiveShield, .Detection, .BlurStyle, .AppsSystem, .Appearance, .TestLab]
+        for i in 0..6u64 {
+            s.tab = tabs[i]
+            scene.invalidate()
+            let kind = scene.step_host_with(s, mut win) { st, mut v => draw_app_main(WinId.Main, st, mut v) }
+            let _ = win.present_offscreen(mut scene, kind, false)
+            let findings = ui.lint_layout(scene, ui.LayoutLintConfig.strict())
+            assert findings.len() == 0u64
+        }
+    }
 }

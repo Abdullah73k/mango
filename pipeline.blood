@@ -4,14 +4,16 @@ pub struct ProcessResult {
     pub report: PageReport
     pub output_image: Option<image.Image>
     pub explicit_boxes: Vec<DetBox>
+    pub shield_boxes: Vec<DetBox>
 }
 
-/// Full 3-stage local cascade on a decoded manga page:
-///   Stage 0: `anime_dbrating` (~13 ms) skips ~90% of SFW pages immediately.
-///   Stage 1: `booru_s_aa11` locates bare breasts, side-boob, buttocks, and bare crotch
-///            (plus panel-level refinement when nudity is found so small background panels are caught too).
-///   Stage 2: `ogkalu` speech bubbles + `manga109_yolo` text/faces protect dialogue & faces,
-///            followed by pure-Blood superellipse feathered blur.
+/// Full 3-stage local cascade on a decoded manga page or live screen frame:
+///   Stage 0: `anime_dbrating` (~1.1 ms ANE) skips ~90% of SFW frames immediately.
+///   Stage 1: `booru_s_aa11` (~8.2 ms ANE) locates bare breasts, side-boob, buttocks, and bare crotch
+///            (plus panel-level fallback when high Stage-0 risk finds 0 full-page hits,
+///            and optional strict dark-seinen fallback for heavy cross-hatched scenes like Berserk 007).
+///   Stage 2: `manga109_yolo` (~4.0 ms ANE) text/faces + optional `ogkalu` speech bubbles protect dialogue & faces,
+///            followed by styled superellipse blur/steam/mosaic/dim.
 pub fn process_page_image(
     models: OrtModels,
     img: image.Image,
@@ -29,6 +31,7 @@ pub fn process_page_image(
                 width: img.w,
                 height: img.h,
                 gate_risk: gate.risk,
+                gate_explicit: gate.explicit,
                 gate_passed: false,
                 explicit_count: 0,
                 bubble_shields: 0,
@@ -42,13 +45,55 @@ pub fn process_page_image(
                 blurred: false
             },
             output_image: .None,
-            explicit_boxes: []
+            explicit_boxes: [],
+            shield_boxes: []
         }
     }
 
     let t_det0 = std.perf.now_ns()
-    let explicit_all = infer_booru(models.booru, img, cfg.det_thresh)?
+    let want_seinen = cfg.strict_seinen_fallback && gate.explicit >= 0.30 && gate.risk >= 0.70
+    let booru_out = infer_booru_filtered(models.booru, img, cfg.det_thresh, cfg.parts, want_seinen)?
+    let explicit_all = booru_out.explicit
+    let seinen_fallback = booru_out.fallback
     let detect_ms = (std.perf.now_ns() - t_det0) / 1_000_000
+
+    // Panel fallback: when full-page booru found 0 explicit boxes on a high-risk page (e.g. Berserk 045),
+    // run manga109_yolo (~4 ms ANE) to isolate panels and check each panel before giving up.
+    let m109_cached: Option<Vec<DetBox>> = .None
+    let page_area = img.w.to_f32() * img.h.to_f32()
+    if explicit_all.len() == 0 && cfg.deep_panel_scan && !cfg.fast_live && gate.risk >= 0.50 {
+        let t_pf0 = std.perf.now_ns()
+        let m109 = infer_manga109(models.manga109, img, 0.30)?
+        for i in 0..m109.len() {
+            let d = m109[i]
+            if d.kind == .Frame && d.rect.area() >= page_area * 0.03 {
+                let crop = crop_rgba(img, d.rect)
+                let sub = infer_booru_filtered(models.booru, crop, cfg.panel_det_thresh, cfg.parts, false)?
+                for j in 0..sub.explicit.len() {
+                    let sd = sub.explicit[j]
+                    explicit_all.push(DetBox {
+                        kind: sd.kind,
+                        conf: sd.conf,
+                        rect: Rect {
+                            x1: sd.rect.x1 + d.rect.x1,
+                            y1: sd.rect.y1 + d.rect.y1,
+                            x2: sd.rect.x2 + d.rect.x1,
+                            y2: sd.rect.y2 + d.rect.y1
+                        }
+                    })
+                }
+            }
+        }
+        m109_cached = .Some(move m109)
+        detect_ms += (std.perf.now_ns() - t_pf0) / 1_000_000
+    }
+
+    // Strict dark-seinen fallback (catches heavy cross-hatched dark explicit scenes like Berserk 007)
+    if explicit_all.len() == 0 && want_seinen && seinen_fallback.len() > 0 {
+        for i in 0..seinen_fallback.len() {
+            explicit_all.push(seinen_fallback[i])
+        }
+    }
 
     if explicit_all.len() == 0 {
         return ProcessResult {
@@ -56,6 +101,7 @@ pub fn process_page_image(
                 width: img.w,
                 height: img.h,
                 gate_risk: gate.risk,
+                gate_explicit: gate.explicit,
                 gate_passed: true,
                 explicit_count: 0,
                 bubble_shields: 0,
@@ -69,26 +115,38 @@ pub fn process_page_image(
                 blurred: false
             },
             output_image: .None,
-            explicit_boxes: []
+            explicit_boxes: [],
+            shield_boxes: []
         }
     }
 
-    // Stage 2: Only runs on the ~4% pages with confirmed explicit anatomy!
+    // Stage 2: Speech bubbles, dialogue text, and character face shields + optional panel refinement
     let t_sh0 = std.perf.now_ns()
-    let m109 = infer_manga109(models.manga109, img, 0.30)?
-    let og_shields = infer_ogkalu_bubbles(models.ogkalu, img, cfg.bubble_thresh)?
+    let m109 = match move m109_cached {
+        .Some(v) => v
+        .None => infer_manga109(models.manga109, img, 0.30)?
+    }
+    let og_shields: Vec<DetBox> = if !cfg.fast_live && (cfg.protect_bubbles || cfg.protect_text) {
+        infer_ogkalu_bubbles(models.ogkalu, img, cfg.bubble_thresh)?
+    } else {
+        []
+    }
 
     let shields: Vec<DetBox> = []
     let frames: Vec<Rect> = []
     let bubble_count: u64 = 0
     let text_count: u64 = 0
     let face_count: u64 = 0
-    let page_area = img.w.to_f32() * img.h.to_f32()
 
     for i in 0..og_shields.len() {
         let d = og_shields[i]
-        if d.kind == .Bubble { bubble_count += 1 } else { text_count += 1 }
-        shields.push(d)
+        if d.kind == .Bubble && cfg.protect_bubbles {
+            bubble_count += 1
+            shields.push(d)
+        } else if d.kind == .Text && cfg.protect_text {
+            text_count += 1
+            shields.push(d)
+        }
     }
     for i in 0..m109.len() {
         let d = m109[i]
@@ -99,41 +157,53 @@ pub fn process_page_image(
                 }
             }
             .Text => {
-                text_count += 1
-                shields.push(d)
+                if cfg.protect_text {
+                    text_count += 1
+                    shields.push(d)
+                }
             }
             .Face => {
-                face_count += 1
-                shields.push(d)
+                if cfg.protect_faces {
+                    face_count += 1
+                    shields.push(d)
+                }
             }
             _ => ()
         }
     }
 
-    // Panel-level pass catches smaller background/bottom-panel explicit regions cleanly.
-    for i in 0..frames.len() {
-        let fr = frames[i]
-        let crop = crop_rgba(img, fr)
-        let sub = infer_booru(models.booru, crop, cfg.panel_det_thresh)?
-        for j in 0..sub.len() {
-            let sd = sub[j]
-            explicit_all.push(DetBox {
-                kind: sd.kind,
-                conf: sd.conf,
-                rect: Rect {
-                    x1: sd.rect.x1 + fr.x1,
-                    y1: sd.rect.y1 + fr.y1,
-                    x2: sd.rect.x2 + fr.x1,
-                    y2: sd.rect.y2 + fr.y1
-                }
-            })
+    // Panel-level refinement catches smaller background/bottom-panel explicit regions cleanly.
+    if cfg.deep_panel_scan && !cfg.fast_live {
+        for i in 0..frames.len() {
+            let fr = frames[i]
+            let crop = crop_rgba(img, fr)
+            let sub = infer_booru_filtered(models.booru, crop, cfg.panel_det_thresh, cfg.parts, false)?
+            for j in 0..sub.explicit.len() {
+                let sd = sub.explicit[j]
+                explicit_all.push(DetBox {
+                    kind: sd.kind,
+                    conf: sd.conf,
+                    rect: Rect {
+                        x1: sd.rect.x1 + fr.x1,
+                        y1: sd.rect.y1 + fr.y1,
+                        x2: sd.rect.x2 + fr.x1,
+                        y2: sd.rect.y2 + fr.y1
+                    }
+                })
+            }
         }
     }
+
     let explicit_final = nms_boxes(move explicit_all, 0.45, false)
     let shield_ms = (std.perf.now_ns() - t_sh0) / 1_000_000
 
     let t_bl0 = std.perf.now_ns()
-    let blurred_img = apply_selective_blur(img, explicit_final.view_of(), shields.view_of(), cfg.blur_radius)
+    let blurred_img = if cfg.fast_live && cfg.style != .Gaussian {
+        // Native overlay synthesizes Steam/Mosaic/Dim directly on GPU without CPU blur
+        img.clone()
+    } else {
+        apply_styled_censor(img, explicit_final.view_of(), shields.view_of(), cfg)
+    }
     let blur_ms = (std.perf.now_ns() - t_bl0) / 1_000_000
 
     let explicit_count = explicit_final.len()
@@ -142,6 +212,7 @@ pub fn process_page_image(
             width: img.w,
             height: img.h,
             gate_risk: gate.risk,
+            gate_explicit: gate.explicit,
             gate_passed: true,
             explicit_count,
             bubble_shields: bubble_count,
@@ -155,7 +226,8 @@ pub fn process_page_image(
             blurred: explicit_count > 0
         },
         output_image: .Some(move blurred_img),
-        explicit_boxes: move explicit_final
+        explicit_boxes: move explicit_final,
+        shield_boxes: move shields
     }
 }
 

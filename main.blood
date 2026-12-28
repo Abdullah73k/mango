@@ -1,24 +1,5 @@
 namespace noramlmanga
 
-priv fn default_models_dir() -> str needs { std.sys.Env } {
-    if std.sys.Env.var("NORAMLMANGA_MODELS") is .Some(d) {
-        if !d.is_empty() { return d }
-    }
-    if std.sys.Env.var("HOME") is .Some(home) {
-        return std.path.join(home, ".cache/noramlmanga/models")
-    }
-    "models"
-}
-
-priv fn resolve_model_paths(dir: str) -> ModelPaths {
-    ModelPaths {
-        dbrating: std.path.join(dir, "anime_dbrating_mnv3.onnx"),
-        booru: std.path.join(dir, "booru_yolov8s_aa11.onnx"),
-        manga109: std.path.join(dir, "manga109_yolo11n.onnx"),
-        ogkalu: std.path.join(dir, "ogkalu_bubble_v4s_int8.onnx")
-    }
-}
-
 priv fn is_manga_image(name: str) -> bool {
     name.ends_with(".webp") || name.ends_with(".WEBP") ||
     name.ends_with(".png") || name.ends_with(".PNG") ||
@@ -36,12 +17,24 @@ priv fn replace_ext_jpg(name: str) -> str {
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(
-        "noramlmanga — fast local manga explicit-region blur engine (Blood v0.0.25)\n\n"
+        "NoramlManga v0.2 — native cross-platform local manga explicit-region blur shield (Blood v0.0.25)\n\n"
     )?
     std.sys.Stdio.write_out("Usage:\n")?
-    std.sys.Stdio.write_out("  noramlmanga serve [--port 7788] [--models DIR] [--thresh 0.48] [--gate 0.35]\n")?
-    std.sys.Stdio.write_out("  noramlmanga blur <in_img> <out_img> [--models DIR] [--thresh 0.48] [--gate 0.35] [--force]\n")?
-    std.sys.Stdio.write_out("  noramlmanga scan <in_dir> [--out DIR] [--models DIR] [--thresh 0.48] [--gate 0.35]\n")?
+    std.sys.Stdio.write_out("  noramlmanga                                 Launch native desktop shield & settings UI\n")?
+    std.sys.Stdio.write_out("  noramlmanga blur <in_img> <out_img> [opts]  Blur a single manga image file\n")?
+    std.sys.Stdio.write_out("  noramlmanga scan <in_dir> [--out DIR]       Batch-scan a manga chapter folder\n")?
+    std.sys.Stdio.write_out("  noramlmanga qa-render <out_dir>             Render Retina 2x headless UI QA screenshots\n\n")?
+    std.sys.Stdio.write_out("Options:\n")?
+    std.sys.Stdio.write_out("  --models DIR          Models directory (default: ~/.cache/noramlmanga/models)\n")?
+    std.sys.Stdio.write_out("  --gate F              Stage-0 gatekeeper threshold (default: 0.35)\n")?
+    std.sys.Stdio.write_out("  --thresh F            Stage-1 explicit detection threshold (default: 0.50)\n")?
+    std.sys.Stdio.write_out("  --panel-thresh F      Panel-crop refinement threshold (default: 0.48)\n")?
+    std.sys.Stdio.write_out("  --style NAME          gaussian | steam | mosaic | dim (default: gaussian)\n")?
+    std.sys.Stdio.write_out("  --radius N            Gaussian blur radius in px (default: 22)\n")?
+    std.sys.Stdio.write_out("  --strict-seinen       Enable dark-seinen cross-hatched fallback (e.g. Berserk 007)\n")?
+    std.sys.Stdio.write_out("  --debug-boxes         Draw crimson explicit & emerald shield outlines\n")?
+    std.sys.Stdio.write_out("  --cpu                 Force CPU ONNX Runtime instead of Apple Neural Engine\n")?
+    std.sys.Stdio.write_out("  --force               Skip Stage-0 gatekeeper and scan every page\n")?
 }
 
 priv fn parse_opt_f32(args: Vec<str>, flag: str, fallback: f32) -> f32 {
@@ -79,20 +72,27 @@ priv fn has_flag(args: Vec<str>, flag: str) -> bool {
     false
 }
 
+priv fn parse_style(name: str) -> BlurStyle {
+    if name == "steam" || name == "frosted" { return .FrostedSteam }
+    if name == "mosaic" || name == "pixel" { return .PixelMosaic }
+    if name == "dim" || name == "soft_dim" { return .SoftDim }
+    .Gaussian
+}
+
 priv fn write_line(s: str) needs { std.sys.Stdio } {
     std.sys.Stdio.write_out(s) catch {
         e => std.sys.Stdio.eprintln("stdout error: $e")
     }
 }
 
-priv fn cmd_blur(args: Vec<str>, cfg: BlurConfig, models_dir: str) -> u8 needs { OrtSys, std.sys.Fs, std.sys.Stdio } {
+priv fn cmd_blur(args: Vec<str>, cfg: BlurConfig, models_dir: str, compute_mode: i32) -> u8 needs { OrtSys, std.sys.Fs, std.sys.Stdio } {
     if args.len() < 3 {
         std.sys.Stdio.eprintln("usage: noramlmanga blur <in_img> <out_img>")
         return 2
     }
     let in_path = args[1].clone()
     let out_path = args[2].clone()
-    let models = load_ort_models(resolve_model_paths(models_dir), 4) catch {
+    let models = load_ort_models_ex(models_dir, 4, compute_mode) catch {
         e => { std.sys.Stdio.eprintln("model error: $e"); return 1 }
     }
     defer close_ort_models(models)
@@ -105,7 +105,7 @@ priv fn cmd_blur(args: Vec<str>, cfg: BlurConfig, models_dir: str) -> u8 needs {
     }
     let r = res.report
     write_line(
-        "page ${r.width}x${r.height} | gate_risk=${r.gate_risk} passed=${r.gate_passed} | explicit=${r.explicit_count} bubbles=${r.bubble_shields} text=${r.text_shields} faces=${r.face_shields} | decode=${r.decode_ms}ms gate=${r.gate_ms}ms det=${r.detect_ms}ms shield=${r.shield_ms}ms blur=${r.blur_ms}ms\n"
+        "engine=${models.engine_label()} | page ${r.width}x${r.height} | gate_risk=${r.gate_risk} passed=${r.gate_passed} | explicit=${r.explicit_count} bubbles=${r.bubble_shields} text=${r.text_shields} faces=${r.face_shields} | decode=${r.decode_ms}ms gate=${r.gate_ms}ms det=${r.detect_ms}ms shield=${r.shield_ms}ms blur=${r.blur_ms}ms\n"
     )
     if res.output_image is .Some(img) {
         let encoded = if out_path.ends_with(".png") || out_path.ends_with(".PNG") {
@@ -130,7 +130,7 @@ priv fn cmd_blur(args: Vec<str>, cfg: BlurConfig, models_dir: str) -> u8 needs {
     0
 }
 
-priv fn cmd_scan(args: Vec<str>, cfg: BlurConfig, models_dir: str) -> u8 needs { OrtSys, std.sys.Fs, std.sys.Stdio } {
+priv fn cmd_scan(args: Vec<str>, cfg: BlurConfig, models_dir: str, compute_mode: i32) -> u8 needs { OrtSys, std.sys.Fs, std.sys.Stdio } {
     if args.len() < 2 {
         std.sys.Stdio.eprintln("usage: noramlmanga scan <in_dir> [--out DIR]")
         return 2
@@ -138,10 +138,11 @@ priv fn cmd_scan(args: Vec<str>, cfg: BlurConfig, models_dir: str) -> u8 needs {
     let in_dir = args[1].clone()
     let out_dir = parse_opt_str(args, "--out", "")
 
-    let models = load_ort_models(resolve_model_paths(models_dir), 4) catch {
+    let models = load_ort_models_ex(models_dir, 4, compute_mode) catch {
         e => { std.sys.Stdio.eprintln("model error: $e"); return 1 }
     }
     defer close_ort_models(models)
+    write_line("engine=${models.engine_label()} | gate=${cfg.gate_thresh} thresh=${cfg.det_thresh} strict_seinen=${cfg.strict_seinen_fallback}\n")
 
     let entries = std.sys.Fs.list(in_dir) catch {
         e => { std.sys.Stdio.eprintln("list error: $e"); return 1 }
@@ -205,43 +206,45 @@ priv fn cmd_scan(args: Vec<str>, cfg: BlurConfig, models_dir: str) -> u8 needs {
     0
 }
 
-priv fn cmd_serve(args: Vec<str>, cfg: BlurConfig, models_dir: str) -> u8 needs { OrtSys, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
-    let port = parse_opt_u64(args, "--port", 7788).to_u16()
-    let models = load_ort_models(resolve_model_paths(models_dir), 4) catch {
-        e => { std.sys.Stdio.eprintln("model error: $e"); return 1 }
-    }
-    defer close_ort_models(models)
-    run_http_daemon(models, port, cfg) catch {
-        e => { std.sys.Stdio.eprintln("daemon error: $e"); return 1 }
-    }
-    0
-}
-
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Random } {
-    provide { noramlmanga.OrtSys } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { noramlmanga.OrtSys, noramlmanga.ShieldSys, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
         let args = std.os.args()
-        if args.len() == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
-            print_usage() catch { e => std.sys.Stdio.eprintln("stdout error: $e") }
-            return 0
-        }
-        let models_dir = parse_opt_str(args, "--models", default_models_dir())
-        let cfg = BlurConfig {
-            gate_thresh: parse_opt_f32(args, "--gate", 0.45),
-            det_thresh: parse_opt_f32(args, "--thresh", 0.50),
-            panel_det_thresh: parse_opt_f32(args, "--panel-thresh", 0.46),
-            bubble_thresh: parse_opt_f32(args, "--bubble-thresh", 0.40),
-            force_detect: has_flag(args, "--force"),
-            blur_radius: parse_opt_u64(args, "--radius", 22).to_u32(),
-            jpeg_quality: parse_opt_u64(args, "--quality", 90).to_u32()
+
+        // Default (double-click .app, Spotlight, Dock, or `noramlmanga` with no args): launch native GUI!
+        if args.len() == 0 || args[0] == "app" || args[0].starts_with("-psn_") {
+            return run_desktop_app()
         }
 
         let cmd = args[0].clone()
-        if cmd == "serve" {
-            cmd_serve(args, cfg, models_dir)
-        } else if cmd == "blur" {
-            cmd_blur(args, cfg, models_dir)
+        if cmd == "help" || cmd == "--help" || cmd == "-h" {
+            print_usage() catch { e => std.sys.Stdio.eprintln("stdout error: $e") }
+            return 0
+        }
+        if cmd == "qa-render" {
+            let out_dir = if args.len() >= 2 { args[1].clone() } else { "ui_qa" }
+            return run_ui_qa_render(out_dir)
+        }
+
+        let models_dir = parse_opt_str(args, "--models", default_models_dir())
+        let compute_mode: i32 = if has_flag(args, "--cpu") { 0i32 } else { 1i32 }
+        let cfg = BlurConfig {
+            gate_thresh: parse_opt_f32(args, "--gate", 0.35),
+            det_thresh: parse_opt_f32(args, "--thresh", 0.50),
+            panel_det_thresh: parse_opt_f32(args, "--panel-thresh", 0.48),
+            bubble_thresh: parse_opt_f32(args, "--bubble-thresh", 0.40),
+            force_detect: has_flag(args, "--force"),
+            deep_panel_scan: !has_flag(args, "--no-panel-scan"),
+            strict_seinen_fallback: has_flag(args, "--strict-seinen"),
+            style: parse_style(parse_opt_str(args, "--style", "gaussian")),
+            blur_radius: parse_opt_u64(args, "--radius", 22).to_u32(),
+            debug_boxes: has_flag(args, "--debug-boxes"),
+            jpeg_quality: parse_opt_u64(args, "--quality", 90).to_u32()
+        }
+
+        if cmd == "blur" {
+            cmd_blur(args, cfg, models_dir, compute_mode)
         } else if cmd == "scan" {
-            cmd_scan(args, cfg, models_dir)
+            cmd_scan(args, cfg, models_dir, compute_mode)
         } else {
             std.sys.Stdio.eprintln("unknown command: $cmd")
             print_usage() catch { e => std.sys.Stdio.eprintln("stdout error: $e") }

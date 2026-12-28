@@ -51,16 +51,16 @@ pub fn softmax_dbrating(vals: [f32]) -> GateScore {
     GateScore { general, sensitive, questionable, explicit, risk }
 }
 
-priv fn booru_explicit_kind(cls_id: u64) -> Option<RegionKind> {
+priv fn booru_explicit_kind(cls_id: u64, parts: DetectionParts) -> Option<RegionKind> {
     // deepghs/booru_yolo yolov8s_aa11 labels:
     // 0:head, 1:bust(clothed), 2:boob(bare), 3:shld(clothed), 4:sideb(bare),
     // 5:belly, 6:nopan(bare crotch), 7:butt(clothed), 8:ass(bare buttocks),
-    // 9:split, 10:sprd(bare crotch spread), 11:vsplt, 12:vsprd(bare crotch spread)
+    // 9:split, 10:sprd(bare crotch spread), 11:vsplt, 12:vsprd(bare crotch spread), 13:hip
     match cls_id {
-        2 => .Some(.Breasts)
-        4 => .Some(.SideBoob)
-        6 | 10 | 12 => .Some(.Crotch)
-        8 => .Some(.Buttocks)
+        2 => if parts.breasts { .Some(.Breasts) } else { .None }
+        4 => if parts.side_boob { .Some(.SideBoob) } else { .None }
+        6 | 10 | 12 => if parts.crotch { .Some(.Crotch) } else { .None }
+        8 => if parts.buttocks { .Some(.Buttocks) } else { .None }
         _ => .None
     }
 }
@@ -98,8 +98,8 @@ pub fn nms_boxes(move dets: Vec<DetBox>, iou_thresh: f32, same_kind_only: bool) 
     kept
 }
 
-/// Parse YOLOv8/11 `[1, 4+C, N]` (or `[1, N, 4+C]`) output for `booru_s_aa11` explicit anatomy.
-pub fn parse_booru_explicit(
+/// Parse YOLOv8/11 `[1, 4+C, N]` output for `booru_s_aa11` explicit anatomy respecting `parts`.
+pub fn parse_booru_filtered(
     raw: [f32],
     d1: u64,
     d2: u64,
@@ -108,7 +108,8 @@ pub fn parse_booru_explicit(
     dy: f32,
     img_w: f32,
     img_h: f32,
-    conf_thresh: f32
+    conf_thresh: f32,
+    parts: DetectionParts
 ) -> Vec<DetBox> {
     let channels_first = d1 <= 100 && d2 > d1
     let n_anchors = if channels_first { d2 } else { d1 }
@@ -133,7 +134,7 @@ pub fn parse_booru_explicit(
             }
         }
         if best_score >= conf_thresh {
-            if booru_explicit_kind(best_cls) is .Some(kind) {
+            if booru_explicit_kind(best_cls, parts) is .Some(kind) {
                 let cx = if channels_first { raw[a] } else { raw[a * stride] }
                 let cy = if channels_first { raw[n_anchors + a] } else { raw[a * stride + 1] }
                 let bw = if channels_first { raw[2 * n_anchors + a] } else { raw[a * stride + 2] }
@@ -149,6 +150,67 @@ pub fn parse_booru_explicit(
         }
     }
     nms_boxes(move cands, 0.45, true)
+}
+
+pub fn parse_booru_explicit(
+    raw: [f32],
+    d1: u64,
+    d2: u64,
+    scale: f32,
+    dx: f32,
+    dy: f32,
+    img_w: f32,
+    img_h: f32,
+    conf_thresh: f32
+) -> Vec<DetBox> {
+    parse_booru_filtered(raw, d1, d2, scale, dx, dy, img_w, img_h, conf_thresh, DetectionParts {})
+}
+
+/// Optional dark-seinen fallback parser: extracts high-confidence `hip` (class 13 >= 0.70)
+/// or `bust` (class 1 >= 0.45) ONLY when Stage 0 flagged strong explicit probability (`E >= 0.30, risk >= 0.70`)
+/// and standard explicit booru classes returned 0 boxes (e.g. heavy cross-hatched dark manga sex scenes).
+pub fn parse_booru_seinen_fallback(
+    raw: [f32],
+    d1: u64,
+    d2: u64,
+    scale: f32,
+    dx: f32,
+    dy: f32,
+    img_w: f32,
+    img_h: f32
+) -> Vec<DetBox> {
+    let channels_first = d1 <= 100 && d2 > d1
+    let n_anchors = if channels_first { d2 } else { d1 }
+    let stride = if channels_first { d1 } else { d2 }
+    if stride <= 17 || n_anchors == 0 { return [] }
+    let inv_scale = 1.0 / scale
+    let cands: Vec<DetBox> = []
+
+    for a in 0..n_anchors {
+        let hip_sc = if channels_first { raw[(4 + 13) * n_anchors + a] } else { raw[a * stride + (4 + 13)] }
+        let bust_sc = if channels_first { raw[(4 + 1) * n_anchors + a] } else { raw[a * stride + (4 + 1)] }
+        let hit_sc: f32 = if hip_sc >= 0.70 {
+            hip_sc
+        } else if bust_sc >= 0.45 {
+            bust_sc
+        } else {
+            0.0
+        }
+        if hit_sc > 0.0 {
+            let cx = if channels_first { raw[a] } else { raw[a * stride] }
+            let cy = if channels_first { raw[n_anchors + a] } else { raw[a * stride + 1] }
+            let bw = if channels_first { raw[2 * n_anchors + a] } else { raw[a * stride + 2] }
+            let bh = if channels_first { raw[3 * n_anchors + a] } else { raw[a * stride + 3] }
+            let x1 = std.f32.clamp((cx - bw * 0.5 - dx) * inv_scale, 0.0, img_w)
+            let y1 = std.f32.clamp((cy - bh * 0.5 - dy) * inv_scale, 0.0, img_h)
+            let x2 = std.f32.clamp((cx + bw * 0.5 - dx) * inv_scale, 0.0, img_w)
+            let y2 = std.f32.clamp((cy + bh * 0.5 - dy) * inv_scale, 0.0, img_h)
+            if x2 > x1 + 8.0 && y2 > y1 + 8.0 {
+                cands.push(DetBox { kind: .FallbackBody, conf: hit_sc, rect: Rect { x1, y1, x2, y2 } })
+            }
+        }
+    }
+    nms_boxes(move cands, 0.45, false)
 }
 
 /// Parse `deepghs/manga109_yolo` output into Face, Frame, and Text detections.

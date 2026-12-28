@@ -7,6 +7,9 @@
 *.o
 *.obj
 /noramlmanga
+dist/
+*.app/
+ui_qa/
 .venv/
 __pycache__/
 *.onnx

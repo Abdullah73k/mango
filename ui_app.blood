@@ -1,0 +1,698 @@
+namespace noramlmanga
+
+pub fn build_app_shell(s: UiAppState, mut sh: ui.app.Shell<WinId, AppMsg>) {
+    let motion_pref: ui.MotionPref = if s.qa_instant_motion || s.cfg.appearance.reduced_motion {
+        .Instant
+    } else {
+        .Full
+    }
+    let spec = ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size.new(860.0, 620.0)
+            min: .Some(ui.app.Size.new(760.0, 520.0))
+            toolbar: .Unified { sidebar_w: 204.0 }
+            close: if s.cfg.system.menubar_background_mode { .Hide } else { .Close }
+            visible: s.window_visible
+        }
+        theme: tokens_theme(s.cfg.appearance.theme)
+        motion: motion_pref
+        screen_share_private: true
+        capacity: 1024u64
+    }
+    sh.window_with(WinId.Main, "NoramlManga", spec)
+    sh.on_close(AppMsg.HideWindow)
+    sh.on_quit(AppMsg.Quit)
+    sh.every("shield_tick", std.time.millis(50), AppMsg.Tick)
+}
+
+pub fn update_app_state(mut s: UiAppState, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>) {
+    match move msg {
+        .SelectTab(t) => s.tab = t
+        .ToggleProtection => {
+            s.cfg.protection.enabled = !s.cfg.protection.enabled
+            s.paused_until_ns = 0u64
+            s.dirty_config = true
+            s.status_note = if s.cfg.protection.enabled { "Protection armed" } else { "Protection off" }
+        }
+        .PauseMinutes(mins) => {
+            let now = std.perf.now_ns()
+            s.paused_until_ns = now + mins * 60u64 * 1_000_000_000u64
+            s.status_note = "Paused for ${mins}m"
+        }
+        .ResumeNow => {
+            s.paused_until_ns = 0u64
+            s.cfg.protection.enabled = true
+            s.dirty_config = true
+            s.status_note = "Protection resumed"
+        }
+        .SetDisplayMode(ix) => {
+            s.cfg.protection.display_mode = if ix == 1u64 { 1u32 } else { 0u32 }
+            s.last_frame_hash = 0u64
+            s.dirty_config = true
+        }
+        .RequestPermission => {
+            s.permission_requested = true
+            s.pending_request_perm = true
+        }
+        .OpenPermissionSettings => {
+            s.permission_requested = true
+            s.pending_open_perm_settings = true
+        }
+        .RecheckPermission => {
+            s.pending_recheck_perm = true
+        }
+
+        // Detection
+        .TogglePartBreasts => { s.cfg.detection.parts.breasts = !s.cfg.detection.parts.breasts; s.dirty_config = true; s.pending_lab_rerun = !s.lab_source_path.is_empty() }
+        .TogglePartSideBoob => { s.cfg.detection.parts.side_boob = !s.cfg.detection.parts.side_boob; s.dirty_config = true; s.pending_lab_rerun = !s.lab_source_path.is_empty() }
+        .TogglePartButtocks => { s.cfg.detection.parts.buttocks = !s.cfg.detection.parts.buttocks; s.dirty_config = true; s.pending_lab_rerun = !s.lab_source_path.is_empty() }
+        .TogglePartCrotch => { s.cfg.detection.parts.crotch = !s.cfg.detection.parts.crotch; s.dirty_config = true; s.pending_lab_rerun = !s.lab_source_path.is_empty() }
+        .SetGateThresh(v) => { s.cfg.detection.gate_thresh = std.f32.clamp(v, 0.10, 0.90); s.dirty_config = true }
+        .SetDetThresh(v) => { s.cfg.detection.det_thresh = std.f32.clamp(v, 0.20, 0.90); s.dirty_config = true }
+        .SetPanelThresh(v) => { s.cfg.detection.panel_det_thresh = std.f32.clamp(v, 0.20, 0.90); s.dirty_config = true }
+        .ToggleProtectBubbles => { s.cfg.detection.shields.protect_bubbles = !s.cfg.detection.shields.protect_bubbles; s.dirty_config = true; s.pending_lab_rerun = !s.lab_source_path.is_empty() }
+        .ToggleProtectText => { s.cfg.detection.shields.protect_text = !s.cfg.detection.shields.protect_text; s.dirty_config = true; s.pending_lab_rerun = !s.lab_source_path.is_empty() }
+        .ToggleProtectFaces => { s.cfg.detection.shields.protect_faces = !s.cfg.detection.shields.protect_faces; s.dirty_config = true; s.pending_lab_rerun = !s.lab_source_path.is_empty() }
+        .ToggleDeepPanelScan => { s.cfg.detection.deep_panel_scan = !s.cfg.detection.deep_panel_scan; s.dirty_config = true; s.pending_lab_rerun = !s.lab_source_path.is_empty() }
+        .ToggleStrictSeinen => { s.cfg.detection.strict_seinen_fallback = !s.cfg.detection.strict_seinen_fallback; s.dirty_config = true; s.pending_lab_rerun = !s.lab_source_path.is_empty() }
+
+        // Blur Style
+        .SetBlurStyle(ix) => { s.cfg.blur.style = BlurStyle.from_index(ix); s.dirty_config = true; s.last_frame_hash = 0u64; s.pending_lab_rerun = !s.lab_source_path.is_empty() }
+        .SetBlurRadius(v) => { s.cfg.blur.radius = std.f32.round(std.f32.clamp(v, 6.0, 48.0)).to_u32(); s.dirty_config = true }
+        .SetFeatherPx(v) => { s.cfg.blur.feather_px = std.f32.round(std.f32.clamp(v, 0.0, 32.0)).to_u32(); s.dirty_config = true }
+        .SetPaddingPx(v) => { s.cfg.blur.padding_px = std.f32.round(std.f32.clamp(v, -8.0, 32.0)).to_i32(); s.dirty_config = true }
+        .SetMosaicBlock(v) => { s.cfg.blur.mosaic_block_size = std.f32.round(std.f32.clamp(v, 6.0, 32.0)).to_u32(); s.dirty_config = true }
+        .SetDimOpacity(v) => { s.cfg.blur.dim_opacity = std.f32.clamp(v, 0.35, 0.98); s.dirty_config = true }
+        .ToggleScrollGuard => { s.cfg.protection.scroll_guard = !s.cfg.protection.scroll_guard; s.dirty_config = true }
+        .ToggleDebugBoxes => { s.cfg.blur.debug_boxes = !s.cfg.blur.debug_boxes; s.dirty_config = true; s.last_frame_hash = 0u64; s.pending_lab_rerun = !s.lab_source_path.is_empty() }
+
+        // Apps & System
+        .ToggleMenubarBg => { s.cfg.system.menubar_background_mode = !s.cfg.system.menubar_background_mode; s.dirty_config = true }
+        .ToggleShowDock => {
+            s.cfg.system.show_dock_icon = !s.cfg.system.show_dock_icon
+            s.pending_sync_dock = true
+            s.dirty_config = true
+        }
+        .ToggleLaunchAtLogin => {
+            s.cfg.system.launch_at_login = !s.cfg.system.launch_at_login
+            s.pending_sync_login = true
+            s.dirty_config = true
+        }
+        .SetCadence(ix) => { s.cfg.system.cadence = ScanCadence.from_index(ix); s.dirty_config = true }
+        .SetComputeMode(ix) => {
+            s.cfg.system.compute_mode = ComputeMode.from_index(ix)
+            s.pending_reload_models = true
+            s.dirty_config = true
+            s.status_note = "Switching compute backend…"
+        }
+        .ReloadModels => {
+            s.pending_reload_models = true
+            s.status_note = "Reloading models…"
+        }
+        .IgnoreFrontmostApp => {
+            let target = if !s.active_bundle_id.is_empty() { s.active_bundle_id.clone() } else { s.active_app_name.clone() }
+            if !target.is_empty() && !s.cfg.system.ignored_apps.contains(target) {
+                s.cfg.system.ignored_apps.push(move target)
+                s.dirty_config = true
+                s.status_note = "Added to ignored apps"
+            }
+        }
+        .RemoveIgnoredApp(ix) => {
+            if ix < s.cfg.system.ignored_apps.len() {
+                let next: Vec<str> = []
+                for i in 0..s.cfg.system.ignored_apps.len() {
+                    if i != ix { next.push(s.cfg.system.ignored_apps[i].clone()) }
+                }
+                s.cfg.system.ignored_apps = move next
+                s.dirty_config = true
+            }
+        }
+        .ResetIgnoredApps => {
+            s.cfg.system.ignored_apps = default_ignored_apps()
+            s.dirty_config = true
+        }
+
+        // Appearance
+        .SetTheme(ix) => { s.cfg.appearance.theme = ThemeMode.from_index(ix); s.dirty_config = true }
+        .SetAccent(sw) => { s.cfg.appearance.accent = sw; s.dirty_config = true }
+        .ToggleReducedMotion => { s.cfg.appearance.reduced_motion = !s.cfg.appearance.reduced_motion; s.dirty_config = true }
+        .ResetAllSettings => {
+            s.cfg = default_app_config()
+            s.dirty_config = true
+            s.pending_sync_dock = true
+            s.pending_sync_login = true
+            s.pending_reload_models = true
+            s.status_note = "Defaults restored"
+        }
+
+        // Test Lab
+        .LabOpenFile => s.pending_lab_pick = true
+        .LabRunSoulEater => s.pending_lab_sample = 1u8
+        .LabRunBerserk => s.pending_lab_sample = 2u8
+        .LabRerunCurrent => s.pending_lab_rerun = true
+        .LabExportResult => s.pending_lab_export = true
+
+        // Lifecycle
+        .Tick => ()
+        .HideWindow => {
+            if s.cfg.system.menubar_background_mode {
+                s.window_visible = false
+            } else {
+                cmds.quit()
+            }
+        }
+        .Quit => cmds.quit()
+    }
+}
+
+priv fn compute_preview_size(img_w: u32, img_h: u32) -> (f32, f32) {
+    let max_w: f32 = 264.0
+    let max_h: f32 = 340.0
+    if img_w == 0u32 || img_h == 0u32 {
+        return (max_w, max_h)
+    }
+    let wf = img_w.to_f32()
+    let hf = img_h.to_f32()
+    let s = std.f32.min(max_w / wf, max_h / hf)
+    (std.f32.max(80.0, wf * s), std.f32.max(80.0, hf * s))
+}
+
+priv fn upload_or_replace_tex(
+    mut r: ui.app.Runner<WinId, AppMsg>,
+    cur: ui.ImageId,
+    img: image.Image
+) -> ui.ImageId needs { ui.WindowHost } {
+    let out = cur
+    let _ = r.with_window(WinId.Main) { mut win =>
+        let rgba: [u8] = img.pixels.view_of()
+        out = if cur.is_none() {
+            win.upload_image(rgba, img.w.to_u64(), img.h.to_u64())
+        } else {
+            win.replace_image(cur, rgba, img.w.to_u64(), img.h.to_u64())
+        }
+    }
+    out
+}
+
+priv fn run_lab_on_path(
+    mut r: ui.app.Runner<WinId, AppMsg>,
+    mut s: UiAppState,
+    path: str
+) needs { OrtSys, ui.WindowHost, std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) catch {
+        e => {
+            s.lab_status = "Could not open $path ($e)"
+            return
+        }
+    }
+    let t_dec0 = std.perf.now_ns()
+    let decoded = image.decode(raw.view_of(), image.Caps.default()) catch {
+        e => {
+            s.lab_status = "Unsupported image format ($e)"
+            return
+        }
+    }
+    let decode_ms = (std.perf.now_ns() - t_dec0) / 1_000_000u64
+
+    s.lab_source_path = path.clone()
+    let (pw, ph) = compute_preview_size(decoded.w, decoded.h)
+    s.lab_preview_w = pw
+    s.lab_preview_h = ph
+    s.lab_orig_id = upload_or_replace_tex(mut r, s.lab_orig_id, decoded)
+
+    if !s.models.is_loaded() {
+        s.lab_blur_id = upload_or_replace_tex(mut r, s.lab_blur_id, decoded)
+        s.lab_orig_img = .Some(move decoded)
+        s.lab_blur_img = .None
+        s.lab_status = "Loaded preview, but AI models are not loaded yet."
+        return
+    }
+
+    let cfg = s.cfg.to_blur_config(false)
+    let res = process_page_image(s.models, decoded, cfg, decode_ms) catch {
+        e => {
+            s.lab_status = "Pipeline error: $e"
+            return
+        }
+    }
+    let rep = res.report
+    s.lab_regions = rep.explicit_count
+    s.lab_shields = rep.bubble_shields + rep.text_shields + rep.face_shields
+    s.lab_gate_risk = rep.gate_risk
+    s.lab_total_ms = rep.gate_ms + rep.detect_ms + rep.shield_ms + rep.blur_ms
+
+    let out_img = match move res.output_image {
+        .Some(bi) => bi
+        .None => decoded.clone()
+    }
+    s.lab_blur_id = upload_or_replace_tex(mut r, s.lab_blur_id, out_img)
+    s.lab_orig_img = .Some(move decoded)
+    s.lab_blur_img = .Some(move out_img)
+    s.lab_status = if rep.blurred {
+        "Blurred ${rep.explicit_count} explicit regions while protecting ${s.lab_shields} bubbles/text/faces (${s.lab_total_ms} ms)."
+    } else {
+        "Page looks clean (gate risk ${fmt_f32_2(rep.gate_risk)}, 0 explicit regions, ${s.lab_total_ms} ms)."
+    }
+}
+
+priv fn resolve_sample_path(which: u8) -> str needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if which == 1u8 {
+        let p = std.path.join(home, "Desktop/Soul Eater Offline/soul_eater_images/chapter-5/032.webp")
+        if (std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }) { return p }
+    } else if which == 2u8 {
+        let p1 = "/Users/abdullah/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/2b30f4e8-d77e-4aa8-9ba3-dcf7cf5bea25/scratch/berserk_a0/pages/052.jpg"
+        if (std.sys.Fs.exists(p1) catch { std.sys.IoError { .. } => false }) { return p1 }
+    }
+    ""
+}
+
+priv fn reload_models_into(mut s: UiAppState) needs { OrtSys, std.sys.Env, std.sys.Fs } {
+    if s.models.is_loaded() {
+        close_ort_models(s.models)
+        s.models = OrtModels.empty()
+    }
+    let dir = resolve_active_models_dir(s.cfg)
+    let loaded = load_ort_models_ex(dir, s.cfg.system.ort_threads.to_i32(), s.cfg.system.compute_mode.to_ort_mode()) catch {
+        e => {
+            s.model_error = "Failed loading ONNX models from $dir ($e)"
+            s.status_note = "Models missing"
+            return
+        }
+    }
+    s.models = loaded
+    s.model_error = ""
+    s.last_frame_hash = 0u64
+    s.status_note = loaded.engine_label()
+}
+
+priv fn sync_tray_indicator(s: UiAppState) needs { ShieldSys } {
+    let now_ns = std.perf.now_ns()
+    let paused = is_shield_paused(s, now_ns)
+    let active = s.cfg.protection.enabled && !paused && s.screen_permission && s.models.is_loaded()
+    ShieldSys.tray_set_state(
+        if active { 1i32 } else { 0i32 },
+        if paused { 1i32 } else { 0i32 },
+        s.regions_blurred
+    )
+}
+
+priv fn step_live_shield(mut s: UiAppState) needs { OrtSys, ShieldSys } {
+    let now_ns = std.perf.now_ns()
+    let interval_ns = s.cfg.system.cadence.interval_ms() * 1_000_000u64
+    if now_ns < s.last_scan_ns + interval_ns {
+        return
+    }
+    s.last_scan_ns = now_ns
+
+    // Refresh frontmost app context cleanly on every scan cadence
+    let app_name = shield_read_active_app_name()
+    let bundle_id = shield_read_active_bundle_id()
+    let ignored = is_app_ignored(bundle_id, app_name, s.cfg.system.ignored_apps.view_of())
+    s.active_app_name = move app_name
+    s.active_bundle_id = move bundle_id
+    s.active_app_ignored = ignored
+
+    let paused = is_shield_paused(s, now_ns)
+    if !s.cfg.protection.enabled || paused || !s.screen_permission || !s.models.is_loaded() || ignored {
+        if s.active_overlay_regions > 0u64 {
+            ShieldSys.overlay_clear()
+            s.active_overlay_regions = 0u64
+        }
+        sync_tray_indicator(s)
+        return
+    }
+
+    let cap = match capture_screen_frame(s.cfg.protection.display_mode, 1280u32) {
+        .Ok(c) => c
+        .Err(rc) => {
+            if rc == -2i32 {
+                s.screen_permission = false
+                if s.active_overlay_regions > 0u64 {
+                    ShieldSys.overlay_clear()
+                    s.active_overlay_regions = 0u64
+                }
+            }
+            sync_tray_indicator(s)
+            return
+        }
+    }
+
+    let h = frame_coarse_hash(cap.img.pixels.view_of(), cap.img.w, cap.img.h)
+    if h == s.last_frame_hash && h != 0u64 {
+        return
+    }
+    s.last_frame_hash = h
+
+    let t0 = std.perf.now_ns()
+    let cfg = s.cfg.to_blur_config(true)
+    let res = process_page_image(s.models, cap.img, cfg, 0u64) catch {
+        e => {
+            s.status_note = "Inference error: $e"
+            return
+        }
+    }
+    let dt_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    s.frames_scanned += 1u64
+    s.last_latency_ms = dt_ms
+
+    if res.explicit_boxes.len() > 0u64 {
+        s.last_hit_ns = now_ns
+        s.regions_blurred += res.explicit_boxes.len()
+        s.active_overlay_regions = res.explicit_boxes.len()
+        let _ = push_live_overlay(
+            res.output_image,
+            cap.img.w,
+            cap.img.h,
+            res.explicit_boxes.view_of(),
+            res.shield_boxes.view_of(),
+            s.cfg
+        )
+    } else {
+        let hold_ns = s.cfg.protection.scroll_guard_hold_ms.to_u64() * 1_000_000u64
+        let hold_active = s.cfg.protection.scroll_guard && s.active_overlay_regions > 0u64 && (now_ns < s.last_hit_ns + hold_ns)
+        if !hold_active && s.active_overlay_regions > 0u64 {
+            ShieldSys.overlay_clear()
+            s.active_overlay_regions = 0u64
+        }
+    }
+    sync_tray_indicator(s)
+}
+
+/// Launch the native cross-platform Blood desktop application (`NoramlManga.app`).
+pub fn run_desktop_app() -> u8 needs { OrtSys, ShieldSys, ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cfg = load_app_config()
+    let login_now = ShieldSys.get_launch_at_login() == 1i32
+    cfg.system.launch_at_login = login_now
+    let has_perm = ShieldSys.has_screen_permission() == 1i32
+
+    let s = UiAppState {
+        cfg: move cfg,
+        models: OrtModels.empty(),
+        screen_permission: has_perm
+    }
+    reload_models_into(mut s)
+
+    let _ = ShieldSys.tray_init()
+    defer ShieldSys.tray_shutdown()
+    defer ShieldSys.overlay_shutdown()
+    defer close_ort_models(s.models)
+
+    let r = ui.app.Runner.open<WinId, AppMsg>()
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    r.set_idle_wait_ms(50u64)
+
+    let dock_synced_once = false
+    sync_tray_indicator(s)
+
+    while r.next(mut s, build_app_shell, draw_app_main, update_app_state) {
+        if !dock_synced_once {
+            dock_synced_once = true
+            if !s.cfg.system.show_dock_icon {
+                let _ = r.with_window(WinId.Main) { mut sh => let _ = sh.set_dock_icon_visible(false) }
+                let _ = ShieldSys.set_dock_visible(0i32)
+            }
+        }
+
+        // Drain menu bar tray actions
+        loop {
+            let act = ShieldSys.tray_poll_action()
+            if act == TRAY_ACTION_NONE { break }
+            if act == TRAY_ACTION_OPEN_WINDOW {
+                s.window_visible = true
+                ShieldSys.activate_app()
+                r.invalidate(WinId.Main)
+            } else if act == TRAY_ACTION_TOGGLE_PROTECTION {
+                s.cfg.protection.enabled = !s.cfg.protection.enabled
+                s.paused_until_ns = 0u64
+                s.dirty_config = true
+                sync_tray_indicator(s)
+                r.invalidate(WinId.Main)
+            } else if act == TRAY_ACTION_PAUSE_5M {
+                s.paused_until_ns = std.perf.now_ns() + 300u64 * 1_000_000_000u64
+                sync_tray_indicator(s)
+                r.invalidate(WinId.Main)
+            } else if act == TRAY_ACTION_QUIT {
+                r.request_quit()
+            }
+        }
+
+        if s.pending_request_perm {
+            s.pending_request_perm = false
+            let granted = ShieldSys.request_screen_permission() == 1i32
+            s.screen_permission = granted
+            if !granted {
+                let _ = ShieldSys.open_screen_settings()
+            }
+            sync_tray_indicator(s)
+            r.invalidate(WinId.Main)
+        }
+        if s.pending_open_perm_settings {
+            s.pending_open_perm_settings = false
+            let _ = ShieldSys.open_screen_settings()
+        }
+        if s.pending_recheck_perm {
+            s.pending_recheck_perm = false
+            s.screen_permission = ShieldSys.has_screen_permission() == 1i32
+            s.status_note = if s.screen_permission { "Screen access granted" } else { "Still waiting — relaunch after enabling" }
+            sync_tray_indicator(s)
+            r.invalidate(WinId.Main)
+        }
+        if s.pending_sync_dock {
+            s.pending_sync_dock = false
+            let vis = s.cfg.system.show_dock_icon
+            let _ = r.with_window(WinId.Main) { mut sh => let _ = sh.set_dock_icon_visible(vis) }
+            let _ = ShieldSys.set_dock_visible(if vis { 1i32 } else { 0i32 })
+        }
+        if s.pending_sync_login {
+            s.pending_sync_login = false
+            let en = if s.cfg.system.launch_at_login { 1i32 } else { 0i32 }
+            let _ = ShieldSys.set_launch_at_login(en, .None)
+        }
+        if s.pending_reload_models {
+            s.pending_reload_models = false
+            reload_models_into(mut s)
+            sync_tray_indicator(s)
+            r.invalidate(WinId.Main)
+        }
+        if s.pending_lab_pick {
+            s.pending_lab_pick = false
+            let opts = ui.desktop.OpenFileOptions {
+                title: .Some("Choose Manga Page"),
+                prompt: .Some("Test Blur"),
+                allowed_extensions: ["png", "jpg", "jpeg", "webp"]
+            }
+            let picked = ui.desktop.open_files(opts) catch {
+                e => { s.lab_status = "File picker failed: $e"; .None }
+            }
+            if picked is .Some(files) {
+                if files.len() > 0u64 {
+                    run_lab_on_path(mut r, mut s, files[0])
+                    r.invalidate(WinId.Main)
+                }
+            }
+        }
+        if s.pending_lab_sample > 0u8 {
+            let which = s.pending_lab_sample
+            s.pending_lab_sample = 0u8
+            let sp = resolve_sample_path(which)
+            if sp.is_empty() {
+                s.lab_status = "Sample manga page not found on disk — use Open Manga Page… instead."
+            } else {
+                run_lab_on_path(mut r, mut s, sp)
+            }
+            r.invalidate(WinId.Main)
+        }
+        if s.pending_lab_rerun {
+            s.pending_lab_rerun = false
+            if !s.lab_source_path.is_empty() {
+                let p = s.lab_source_path.clone()
+                run_lab_on_path(mut r, mut s, p)
+                r.invalidate(WinId.Main)
+            }
+        }
+        if s.pending_lab_export {
+            s.pending_lab_export = false
+            if s.lab_blur_img is .Some(ref_img) {
+                let opts = ui.desktop.SaveFileOptions {
+                    title: .Some("Export Protected Manga Page"),
+                    prompt: .Some("Export"),
+                    default_name: .Some("noramlmanga_blurred.png"),
+                    allowed_extensions: ["png", "jpg", "jpeg"]
+                }
+                let save_to = ui.desktop.save_file(opts) catch {
+                    e => { s.lab_status = "Save dialog failed: $e"; .None }
+                }
+                if save_to is .Some(dst) {
+                    let enc_ok = if dst.ends_with(".jpg") || dst.ends_with(".jpeg") {
+                        image.jpeg_encode(ref_img, s.cfg.blur.jpeg_quality) catch {
+                            e => { s.lab_status = "JPEG encode failed: $e"; [] }
+                        }
+                    } else {
+                        image.png_encode(ref_img) catch {
+                            e => { s.lab_status = "PNG encode failed: $e"; [] }
+                        }
+                    }
+                    if enc_ok.len() > 0u64 {
+                        std.sys.Fs.write(dst, enc_ok) catch {
+                            e => s.lab_status = "Export failed: $e"
+                        }
+                        s.lab_status = "Exported to $dst"
+                    }
+                    r.invalidate(WinId.Main)
+                }
+            }
+        }
+        if s.dirty_config {
+            s.dirty_config = false
+            save_app_config(s.cfg) catch {
+                e => s.status_note = "Save failed: $e"
+            }
+        }
+
+        step_live_shield(mut s)
+    }
+
+    0u8
+}
+
+priv fn write_qa_out(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(msg) catch {
+        e => std.sys.Stdio.eprintln("qa stdout error: $e")
+    }
+}
+
+/// Render EVERY UI tab headlessly at Retina 2x (`860x620 -> 1720x1240`) with `motion: .Instant`
+/// and run `ui.lint_layout(..., ui.LayoutLintConfig.strict())` on every rendered scene!
+pub fn run_ui_qa_render(out_dir: str) -> u8 needs { OrtSys, ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.make_dir_all(out_dir) catch {
+        e => { std.sys.Stdio.eprintln("mkdir failed: $e"); return 1u8 }
+    }
+
+    let cfg = default_app_config()
+    let models_dir = default_models_dir()
+    let models = load_ort_models_ex(models_dir, 4i32, 1i32) catch {
+        e => {
+            std.sys.Stdio.eprintln("qa-render note: models unavailable ($e)")
+            OrtModels.empty()
+        }
+    }
+    defer close_ort_models(models)
+
+    let s = UiAppState {
+        cfg: move cfg,
+        models,
+        screen_permission: true,
+        qa_instant_motion: true,
+        active_app_name: "Brave Browser",
+        active_bundle_id: "com.brave.Browser",
+        frames_scanned: 1428u64,
+        regions_blurred: 39u64,
+        active_overlay_regions: 3u64,
+        last_latency_ms: 13u64,
+        status_note: "Apple Neural Engine · 13 ms"
+    }
+
+    let win = ui.Window.open(860.0, 620.0, "NoramlManga QA", .Dark, .Headless { scale: .Retina2x })
+    if !win.is_open() {
+        std.sys.Stdio.eprintln("failed opening headless GPU window")
+        return 1u8
+    }
+    defer win.close()
+
+    // Load a real Soul Eater page into Test Lab preview if present so Test Lab renders real before/after textures!
+    let sample = resolve_sample_path(1u8)
+    if !sample.is_empty() && s.models.is_loaded() {
+        let raw = std.sys.Fs.read(sample) catch {
+            e => { std.sys.Stdio.eprintln("qa-render sample read skipped: $e"); [] }
+        }
+        if raw.len() > 0u64 {
+            let dec_res = try image.decode(raw.view_of(), image.Caps.default())
+            if dec_res is .Ok(decoded) {
+                let (pw, ph) = compute_preview_size(decoded.w, decoded.h)
+                s.lab_preview_w = pw
+                s.lab_preview_h = ph
+                s.lab_orig_id = win.upload_image(decoded.pixels.view_of(), decoded.w.to_u64(), decoded.h.to_u64())
+                let bcfg = s.cfg.to_blur_config(false)
+                let pres = try process_page_image(s.models, decoded, bcfg, 0u64)
+                if pres is .Ok(pr) {
+                    s.lab_regions = pr.report.explicit_count
+                    s.lab_shields = pr.report.bubble_shields + pr.report.text_shields + pr.report.face_shields
+                    s.lab_gate_risk = pr.report.gate_risk
+                    s.lab_total_ms = pr.report.gate_ms + pr.report.detect_ms + pr.report.shield_ms + pr.report.blur_ms
+                    s.lab_status = "Soul Eater ch5/032: blurred ${pr.report.explicit_count} regions, protected ${s.lab_shields} bubbles/text/faces (${s.lab_total_ms} ms)."
+                    if pr.output_image is .Some(bimg) {
+                        s.lab_blur_id = win.upload_image(bimg.pixels.view_of(), bimg.w.to_u64(), bimg.h.to_u64())
+                    }
+                }
+            }
+        }
+    }
+
+    let scene = ui.Scene.open<AppMsg>(2048u64, 860.0, 620.0)
+    scene.prefer(.Instant)
+
+    let tabs: [NavTab; 6] = [.LiveShield, .Detection, .BlurStyle, .AppsSystem, .Appearance, .TestLab]
+    let names: [str; 6] = [
+        "01_live_shield_dark.png",
+        "02_detection_dark.png",
+        "03_blur_style_dark.png",
+        "04_apps_system_dark.png",
+        "05_appearance_dark.png",
+        "06_test_lab_dark.png"
+    ]
+
+    let total_lint: u64 = 0u64
+    for i in 0..6u64 {
+        s.tab = tabs[i]
+        scene.invalidate()
+        let kind = scene.step_host_with(s, mut win) { st, mut v => draw_app_main(WinId.Main, st, mut v) }
+        let _ = win.present_offscreen(mut scene, kind, false)
+        let out_p = std.path.join(out_dir, names[i])
+        let ok = win.screenshot(out_p)
+        let findings = ui.lint_layout(scene, ui.LayoutLintConfig.strict())
+        total_lint += findings.len()
+        write_qa_out("qa-render ${names[i]} saved=${ok} lint_findings=${findings.len()}\n")
+        for j in 0..findings.len() {
+            let f = findings[j]
+            std.sys.Stdio.eprintln("  lint[${names[i]}] node=${f.node}: ${f.detail} (measured=${f.measured} limit=${f.limit})")
+        }
+    }
+
+    // Also render Live Shield with TCC Permission Banner + Light Theme + Cobalt Accent!
+    s.tab = .LiveShield
+    s.screen_permission = false
+    scene.invalidate()
+    let kind_perm = scene.step_host_with(s, mut win) { st, mut v => draw_app_main(WinId.Main, st, mut v) }
+    let _ = win.present_offscreen(mut scene, kind_perm, false)
+    let p_perm = std.path.join(out_dir, "07_live_shield_tcc_dark.png")
+    let ok_perm = win.screenshot(p_perm)
+    let f_perm = ui.lint_layout(scene, ui.LayoutLintConfig.strict())
+    total_lint += f_perm.len()
+    write_qa_out("qa-render 07_live_shield_tcc_dark.png saved=${ok_perm} lint_findings=${f_perm.len()}\n")
+    for j in 0..f_perm.len() {
+        let f = f_perm[j]
+        std.sys.Stdio.eprintln("  lint[07_tcc] node=${f.node}: ${f.detail} (measured=${f.measured} limit=${f.limit})")
+    }
+
+    s.screen_permission = true
+    s.cfg.appearance.theme = .Light
+    s.cfg.appearance.accent = .Cobalt
+    s.tab = .Appearance
+    scene.invalidate()
+    let kind_light = scene.step_host_with(s, mut win) { st, mut v => draw_app_main(WinId.Main, st, mut v) }
+    let _ = win.present_offscreen(mut scene, kind_light, false)
+    let p_light = std.path.join(out_dir, "08_appearance_light_cobalt.png")
+    let ok_light = win.screenshot(p_light)
+    let f_light = ui.lint_layout(scene, ui.LayoutLintConfig.strict())
+    total_lint += f_light.len()
+    write_qa_out("qa-render 08_appearance_light_cobalt.png saved=${ok_light} lint_findings=${f_light.len()}\n")
+    for j in 0..f_light.len() {
+        let f = f_light[j]
+        std.sys.Stdio.eprintln("  lint[08_light] node=${f.node}: ${f.detail} (measured=${f.measured} limit=${f.limit})")
+    }
+
+    write_qa_out("qa-render complete: total_lint_findings=${total_lint}\n")
+    0u8
+}

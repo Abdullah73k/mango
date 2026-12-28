@@ -1,0 +1,95 @@
+namespace noramlmanga
+
+/// Resolved Anomaly/Rune color palette for Dark or Light mode + selected accent swatch.
+pub struct UiPalette {
+    pub dark: bool
+    pub sunken: ui.Color
+    pub base: ui.Color
+    pub raised: ui.Color
+    pub overlay: ui.Color
+    pub hover: ui.Color
+    pub border: ui.Color
+    pub text: ui.Color
+    pub muted: ui.Color
+    pub subtle: ui.Color
+    pub accent: ui.Color
+    pub accent_soft: ui.Color
+    pub ok: ui.Color
+    pub warn: ui.Color
+    pub danger: ui.Color
+    pub on_accent: ui.Color
+}
+
+pub fn accent_color_for(swatch: AccentSwatch, dark: bool) -> ui.Color {
+    let hex: u32 = if dark {
+        match swatch {
+            .BloodRed => 0xe8605bu32
+            .Cobalt   => 0x3b82f6u32
+            .Violet   => 0x9b6bffu32
+            .Rose     => 0xf45b96u32
+            .Amber    => 0xf59e0bu32
+            .Emerald  => 0x34c77bu32
+        }
+    } else {
+        match swatch {
+            .BloodRed => 0xc52b30u32
+            .Cobalt   => 0x2563ebu32
+            .Violet   => 0x7c3aedu32
+            .Rose     => 0xdb2777u32
+            .Amber    => 0xd97706u32
+            .Emerald  => 0x16a34au32
+        }
+    }
+    ui.Color.from_rgb(hex, 1.0)
+}
+
+pub fn ui_palette(theme: ThemeMode, swatch: AccentSwatch) -> UiPalette {
+    let dark = theme == .Dark
+    let accent = accent_color_for(swatch, dark)
+    if dark {
+        UiPalette {
+            dark: true,
+            sunken: ui.Color.from_rgb(0x080b0fu32, 1.0),
+            base: ui.Color.from_rgb(0x0f1216u32, 1.0),
+            raised: ui.Color.from_rgb(0x15191eu32, 1.0),
+            overlay: ui.Color.from_rgb(0x1d2126u32, 1.0),
+            hover: ui.Color.from_rgb(0x20252cu32, 1.0),
+            border: ui.Color.from_rgb(0x232930u32, 1.0),
+            text: ui.Color.from_rgb(0xdee2e7u32, 1.0),
+            muted: ui.Color.from_rgb(0x9a9fa6u32, 1.0),
+            subtle: ui.Color.from_rgb(0x6c727bu32, 1.0),
+            accent,
+            accent_soft: accent.with_alpha(0.16),
+            ok: ui.Color.from_rgb(0x7ccd8eu32, 1.0),
+            warn: ui.Color.from_rgb(0xe0ae57u32, 1.0),
+            danger: ui.Color.from_rgb(0xfb9890u32, 1.0),
+            on_accent: ui.Color.from_rgb(0xffffffu32, 1.0)
+        }
+    } else {
+        UiPalette {
+            dark: false,
+            sunken: ui.Color.from_rgb(0xffffffu32, 1.0),
+            base: ui.Color.from_rgb(0xf4f7fbu32, 1.0),
+            raised: ui.Color.from_rgb(0xebeff4u32, 1.0),
+            overlay: ui.Color.from_rgb(0xe2e7edu32, 1.0),
+            hover: ui.Color.from_rgb(0xdbe1e8u32, 1.0),
+            border: ui.Color.from_rgb(0xd4dbe5u32, 1.0),
+            text: ui.Color.from_rgb(0x1e2227u32, 1.0),
+            muted: ui.Color.from_rgb(0x4e5359u32, 1.0),
+            subtle: ui.Color.from_rgb(0x73787fu32, 1.0),
+            accent,
+            accent_soft: accent.with_alpha(0.14),
+            ok: ui.Color.from_rgb(0x206b38u32, 1.0),
+            warn: ui.Color.from_rgb(0x9a6204u32, 1.0),
+            danger: ui.Color.from_rgb(0xb83530u32, 1.0),
+            on_accent: ui.Color.from_rgb(0xffffffu32, 1.0)
+        }
+    }
+}
+
+pub fn tokens_theme(theme: ThemeMode) -> ui.tokens.Theme {
+    match theme {
+        .Dark => ui.tokens.Theme.Dark
+        .Light => ui.tokens.Theme.Light
+    }
+}

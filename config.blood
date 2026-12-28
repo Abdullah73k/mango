@@ -1,0 +1,379 @@
+namespace noramlmanga
+
+pub const CONFIG_SCHEMA_VERSION: u32 = 2u32
+
+@derive(std.Json, Eq, Show, Copy)
+pub enum BlurStyle {
+    Gaussian
+    FrostedSteam
+    PixelMosaic
+    SoftDim
+}
+
+pub fn BlurStyle.to_index(s: BlurStyle) -> u64 {
+    match s {
+        .Gaussian => 0u64
+        .FrostedSteam => 1u64
+        .PixelMosaic => 2u64
+        .SoftDim => 3u64
+    }
+}
+
+pub fn BlurStyle.from_index(ix: u64) -> BlurStyle {
+    match ix {
+        0u64 => .Gaussian
+        1u64 => .FrostedSteam
+        2u64 => .PixelMosaic
+        _ => .SoftDim
+    }
+}
+
+pub fn BlurStyle.to_shield_mode(s: BlurStyle) -> i32 {
+    match s {
+        .Gaussian => 0i32
+        .FrostedSteam => 1i32
+        .PixelMosaic => 2i32
+        .SoftDim => 3i32
+    }
+}
+
+@derive(std.Json, Eq, Show, Copy)
+pub enum ScanCadence {
+    Eco
+    Balanced
+    Snappy
+}
+
+pub fn ScanCadence.to_index(c: ScanCadence) -> u64 {
+    match c {
+        .Eco => 0u64
+        .Balanced => 1u64
+        .Snappy => 2u64
+    }
+}
+
+pub fn ScanCadence.from_index(ix: u64) -> ScanCadence {
+    match ix {
+        0u64 => .Eco
+        1u64 => .Balanced
+        _ => .Snappy
+    }
+}
+
+pub fn ScanCadence.interval_ms(c: ScanCadence) -> u64 {
+    match c {
+        .Eco => 200u64
+        .Balanced => 75u64
+        .Snappy => 33u64
+    }
+}
+
+@derive(std.Json, Eq, Show, Copy)
+pub enum ComputeMode {
+    AutoAne
+    CoreMlAll
+    CpuOnly
+}
+
+pub fn ComputeMode.to_index(c: ComputeMode) -> u64 {
+    match c {
+        .AutoAne => 0u64
+        .CoreMlAll => 1u64
+        .CpuOnly => 2u64
+    }
+}
+
+pub fn ComputeMode.from_index(ix: u64) -> ComputeMode {
+    match ix {
+        0u64 => .AutoAne
+        1u64 => .CoreMlAll
+        _ => .CpuOnly
+    }
+}
+
+pub fn ComputeMode.to_ort_mode(c: ComputeMode) -> i32 {
+    match c {
+        .AutoAne => 1i32
+        .CoreMlAll => 2i32
+        .CpuOnly => 0i32
+    }
+}
+
+@derive(std.Json, Eq, Show, Copy)
+pub enum ThemeMode {
+    Dark
+    Light
+}
+
+pub fn ThemeMode.to_index(t: ThemeMode) -> u64 {
+    match t {
+        .Dark => 0u64
+        .Light => 1u64
+    }
+}
+
+pub fn ThemeMode.from_index(ix: u64) -> ThemeMode {
+    if ix == 1u64 { .Light } else { .Dark }
+}
+
+@derive(std.Json, Eq, Show, Copy)
+pub enum AccentSwatch {
+    BloodRed
+    Cobalt
+    Violet
+    Rose
+    Amber
+    Emerald
+}
+
+pub fn AccentSwatch.to_index(a: AccentSwatch) -> u64 {
+    match a {
+        .BloodRed => 0u64
+        .Cobalt => 1u64
+        .Violet => 2u64
+        .Rose => 3u64
+        .Amber => 4u64
+        .Emerald => 5u64
+    }
+}
+
+pub fn AccentSwatch.from_index(ix: u64) -> AccentSwatch {
+    match ix {
+        0u64 => .BloodRed
+        1u64 => .Cobalt
+        2u64 => .Violet
+        3u64 => .Rose
+        4u64 => .Amber
+        _ => .Emerald
+    }
+}
+
+pub fn AccentSwatch.name(a: AccentSwatch) -> str {
+    match a {
+        .BloodRed => "Blood Red"
+        .Cobalt => "Cobalt"
+        .Violet => "Violet"
+        .Rose => "Rose"
+        .Amber => "Amber"
+        .Emerald => "Emerald"
+    }
+}
+
+@derive(std.Json, Eq, Show, Copy)
+pub struct DetectionParts {
+    pub breasts: bool = true
+    pub side_boob: bool = true
+    pub buttocks: bool = true
+    pub crotch: bool = true
+}
+
+@derive(std.Json, Eq, Show, Copy)
+pub struct ShieldSettings {
+    pub protect_bubbles: bool = true
+    pub protect_text: bool = true
+    pub protect_faces: bool = true
+    pub bubble_thresh: f32 = 0.40
+}
+
+@derive(std.Json, Eq, Show, Copy)
+pub struct ProtectionConfig {
+    pub enabled: bool = true
+    pub auto_protect_on_launch: bool = true
+    /// 0 = display under cursor, 1 = primary display
+    pub display_mode: u32 = 0u32
+    pub scroll_guard: bool = true
+    pub scroll_guard_hold_ms: u32 = 180u32
+}
+
+@derive(std.Json, Eq, Show, Copy)
+pub struct DetectionConfig {
+    pub gate_thresh: f32 = 0.35
+    pub det_thresh: f32 = 0.50
+    pub panel_det_thresh: f32 = 0.48
+    pub force_detect: bool = false
+    pub deep_panel_scan: bool = true
+    /// When Stage 0 flags explicit >= 0.30 and risk >= 0.70 with zero booru hits (e.g. heavy cross-hatched dark seinen),
+    /// blur high-confidence body/hip anchors so dark explicit pages are caught too.
+    pub strict_seinen_fallback: bool = false
+    pub parts: DetectionParts = DetectionParts {}
+    pub shields: ShieldSettings = ShieldSettings {}
+}
+
+@derive(std.Json, Eq, Show, Copy)
+pub struct BlurStyleConfig {
+    pub style: BlurStyle = .Gaussian
+    pub radius: u32 = 22u32
+    pub feather_px: u32 = 12u32
+    pub padding_px: i32 = 4i32
+    pub mosaic_block_size: u32 = 16u32
+    pub dim_opacity: f32 = 0.80
+    pub debug_boxes: bool = false
+    pub jpeg_quality: u32 = 90u32
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SystemConfig {
+    pub menubar_background_mode: bool = true
+    pub show_dock_icon: bool = true
+    pub launch_at_login: bool = false
+    pub cadence: ScanCadence = .Balanced
+    pub compute_mode: ComputeMode = .AutoAne
+    pub ort_threads: u32 = 4u32
+    pub models_dir: str = ""
+    pub ignored_apps: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show, Copy)
+pub struct AppearanceConfig {
+    pub theme: ThemeMode = .Dark
+    pub accent: AccentSwatch = .BloodRed
+    pub reduced_motion: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AppConfig {
+    pub schema_version: u32 = CONFIG_SCHEMA_VERSION
+    pub protection: ProtectionConfig = ProtectionConfig {}
+    pub detection: DetectionConfig = DetectionConfig {}
+    pub blur: BlurStyleConfig = BlurStyleConfig {}
+    pub system: SystemConfig = SystemConfig {}
+    pub appearance: AppearanceConfig = AppearanceConfig {}
+}
+
+pub fn default_ignored_apps() -> Vec<str> {
+    [
+        "com.apple.Terminal",
+        "com.mitchellh.ghostty",
+        "dev.zed.Zed",
+        "com.1password.1password",
+        "com.abdullah.noramlmanga"
+    ]
+}
+
+pub fn default_app_config() -> AppConfig {
+    AppConfig {
+        schema_version: CONFIG_SCHEMA_VERSION,
+        protection: ProtectionConfig {},
+        detection: DetectionConfig {},
+        blur: BlurStyleConfig {},
+        system: SystemConfig { ignored_apps: default_ignored_apps() },
+        appearance: AppearanceConfig {}
+    }
+}
+
+pub fn sanitize_app_config(move cfg: AppConfig) -> AppConfig {
+    cfg.detection.gate_thresh = std.f32.clamp(cfg.detection.gate_thresh, 0.10, 0.90)
+    cfg.detection.det_thresh = std.f32.clamp(cfg.detection.det_thresh, 0.20, 0.90)
+    cfg.detection.panel_det_thresh = std.f32.clamp(cfg.detection.panel_det_thresh, 0.20, 0.90)
+    cfg.detection.shields.bubble_thresh = std.f32.clamp(cfg.detection.shields.bubble_thresh, 0.15, 0.90)
+    cfg.blur.radius = std.num.clamp(cfg.blur.radius, 6u32, 48u32)
+    cfg.blur.feather_px = std.num.clamp(cfg.blur.feather_px, 0u32, 36u32)
+    cfg.blur.padding_px = std.num.clamp(cfg.blur.padding_px, -12i32, 40i32)
+    cfg.blur.mosaic_block_size = std.num.clamp(cfg.blur.mosaic_block_size, 6u32, 40u32)
+    cfg.blur.dim_opacity = std.f32.clamp(cfg.blur.dim_opacity, 0.30, 0.98)
+    cfg.blur.jpeg_quality = std.num.clamp(cfg.blur.jpeg_quality, 60u32, 100u32)
+    cfg.system.ort_threads = std.num.clamp(cfg.system.ort_threads, 1u32, 12u32)
+    cfg.protection.scroll_guard_hold_ms = std.num.clamp(cfg.protection.scroll_guard_hold_ms, 50u32, 800u32)
+    cfg
+}
+
+pub fn AppConfig.to_blur_config(cfg: AppConfig, fast_live: bool) -> BlurConfig {
+    BlurConfig {
+        gate_thresh: cfg.detection.gate_thresh,
+        det_thresh: cfg.detection.det_thresh,
+        panel_det_thresh: cfg.detection.panel_det_thresh,
+        bubble_thresh: cfg.detection.shields.bubble_thresh,
+        force_detect: cfg.detection.force_detect,
+        deep_panel_scan: cfg.detection.deep_panel_scan,
+        strict_seinen_fallback: cfg.detection.strict_seinen_fallback,
+        fast_live,
+        parts: cfg.detection.parts,
+        protect_bubbles: cfg.detection.shields.protect_bubbles,
+        protect_text: cfg.detection.shields.protect_text,
+        protect_faces: cfg.detection.shields.protect_faces,
+        style: cfg.blur.style,
+        blur_radius: cfg.blur.radius,
+        feather_px: cfg.blur.feather_px,
+        padding_px: cfg.blur.padding_px,
+        mosaic_block_size: cfg.blur.mosaic_block_size,
+        dim_opacity: cfg.blur.dim_opacity,
+        debug_boxes: cfg.blur.debug_boxes,
+        jpeg_quality: cfg.blur.jpeg_quality
+    }
+}
+
+pub fn config_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        if !xdg.is_empty() {
+            return std.path.join(xdg, "noramlmanga")
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            return std.path.join(home, ".config/noramlmanga")
+        }
+    }
+    ".config/noramlmanga"
+}
+
+pub fn config_path() -> str needs { std.sys.Env } {
+    std.path.join(config_dir(), "config.json")
+}
+
+pub fn default_models_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("NORAMLMANGA_MODELS") is .Some(d) {
+        if !d.is_empty() { return d }
+    }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) {
+        if !xdg.is_empty() { return std.path.join(xdg, "noramlmanga/models") }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() { return std.path.join(home, ".cache/noramlmanga/models") }
+    }
+    "models"
+}
+
+pub fn resolve_active_models_dir(cfg: AppConfig) -> str needs { std.sys.Env } {
+    if !cfg.system.models_dir.is_empty() {
+        return cfg.system.models_dir.clone()
+    }
+    default_models_dir()
+}
+
+pub fn load_app_config() -> AppConfig needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let path = config_path()
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return default_app_config()
+    }
+    let raw = std.sys.Fs.read_text(path) catch {
+        _ => {
+            std.sys.Stdio.eprintln("noramlmanga: failed reading $path; using defaults")
+            return default_app_config()
+        }
+    }
+    let decoded = std.json.decode<AppConfig>(raw) catch {
+        e => {
+            std.sys.Stdio.eprintln("noramlmanga: invalid config at $path ($e); backing up to config.json.bak")
+            let bak = "${path}.bak"
+            std.sys.Fs.rename(path, bak) catch {
+                e2 => std.sys.Stdio.eprintln("noramlmanga: failed backing up $path ($e2)")
+            }
+            return default_app_config()
+        }
+    }
+    sanitize_app_config(move decoded)
+}
+
+pub fn save_app_config(cfg: AppConfig) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = config_dir()
+    std.sys.Fs.make_dir_all(dir)?
+    let path = std.path.join(dir, "config.json")
+    let tmp = std.path.join(dir, "config.json.tmp")
+    let clean = sanitize_app_config(cfg.clone())
+    let raw = std.json.encode<AppConfig>(clean)
+    let pretty = std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw.clone() }
+    let payload = "${pretty}\n"
+    std.sys.write_text(tmp, payload)?
+    std.sys.Fs.rename(tmp, path)?
+}
