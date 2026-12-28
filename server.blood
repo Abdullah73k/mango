@@ -1,0 +1,302 @@
+namespace noramlmanga
+
+priv struct HttpReq {
+    method: str
+    path: str
+    body: Vec<u8>
+}
+
+priv fn find_header_end(data: [u8]) -> Option<u64> {
+    if data.len() < 4 { return .None }
+    for i in 0..(data.len() - 3) {
+        if data[i] == '\r' && data[i + 1] == '\n' && data[i + 2] == '\r' && data[i + 3] == '\n' {
+            return .Some(i + 4)
+        }
+    }
+    .None
+}
+
+priv fn ascii_lower_eq(a: [u8], b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca = a[i]
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32 } else { ca }
+        let cb = b.byte(i)
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+priv fn parse_content_length(header_bytes: [u8]) -> u64 {
+    let at: u64 = 0
+    while at < header_bytes.len() {
+        let start = at
+        let end = std.bytes.next_line(header_bytes, mut at)
+        let line = header_bytes[start..end]
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        if colon < line.len() {
+            let key = line[0..colon]
+            if ascii_lower_eq(key, "content-length") {
+                let raw_val = std.text.from_utf8_lossy(line[(colon + 1)..line.len()]).trim()
+                return std.num.parse_u64(raw_val) ?? 0
+            }
+        }
+    }
+    0
+}
+
+priv fn parse_request_line(header_bytes: [u8]) -> Option<(str, str)> {
+    let at: u64 = 0
+    let end = std.bytes.next_line(header_bytes, mut at)
+    let line = std.text.from_utf8_lossy(header_bytes[0..end])
+    let parts = line.split(" ")
+    if parts.len() < 2 { return .None }
+    .Some((parts[0].clone(), parts[1].clone()))
+}
+
+priv fn read_http_request(fd: std.os.Fd, max_body: u64) -> Option<HttpReq> needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.with_capacity(8192)
+    let header_end: u64 = 0
+    let content_len: u64 = 0
+    let got_headers = false
+
+    loop () {
+        if !got_headers {
+            if find_header_end(rx.view_of()) is .Some(end_pos) {
+                got_headers = true
+                header_end = end_pos
+                content_len = parse_content_length(rx.view_range(0, header_end))
+                if content_len > max_body { return .None }
+            }
+        }
+        if got_headers && rx.len() >= header_end + content_len {
+            break
+        }
+        let n = (try std.sys.Net.recv_upto(fd, mut rx, 65536)).ok() ?? 0
+        if n == 0 {
+            if !got_headers { return .None }
+            break
+        }
+        if !got_headers && rx.len() > 65536 {
+            return .None
+        }
+        continue()
+    }
+
+    let .Some((method, path)) = parse_request_line(rx.view_range(0, header_end)) else { return .None }
+    let body: Vec<u8> = []
+    if content_len > 0 && rx.len() >= header_end {
+        let avail = rx.len() - header_end
+        let take_len = if avail < content_len { avail } else { content_len }
+        let slice = rx.view_range(header_end, header_end + take_len)
+        body = Vec.with_capacity(take_len)
+        for i in 0..take_len {
+            body.push(slice[i])
+        }
+    }
+    .Some(HttpReq { method: move method, path: move path, body: move body })
+}
+
+priv fn send_all(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } {
+    let b = std.bytes.Bytes.with_capacity(data.len())
+    b.push_bytes(data)
+    let sent: u64 = 0
+    while sent < b.len() {
+        let n = (try std.sys.Net.send_from(fd, b, sent)).ok() ?? 0
+        if n == 0 { break }
+        sent += n
+    }
+}
+
+priv fn build_response(status: str, content_type: str, extra_headers: str, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256 + body.len())
+    out.push_str("HTTP/1.1 ")
+    out.push_str(status)
+    out.push_str("\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Expose-Headers: X-Manga-Status, X-Manga-Regions, X-Manga-Total-Ms, X-Manga-Cache\r\nConnection: close\r\n")
+    if !content_type.is_empty() {
+        out.push_str("Content-Type: ")
+        out.push_str(content_type)
+        out.push_str("\r\n")
+    }
+    if !extra_headers.is_empty() {
+        out.push_str(extra_headers)
+    }
+    out.push_str("Content-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\n\r\n")
+    if body.len() > 0 {
+        out.push_bytes(body)
+    }
+    out.into_vec()
+}
+
+priv fn has_image_ext(path: str) -> bool {
+    path.ends_with(".webp") || path.ends_with(".WEBP") ||
+    path.ends_with(".png") || path.ends_with(".PNG") ||
+    path.ends_with(".jpg") || path.ends_with(".JPG") ||
+    path.ends_with(".jpeg") || path.ends_with(".JPEG")
+}
+
+priv fn percent_decode_path(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if c == '%' && i + 2 < raw.len() {
+            let h1 = hex_val(raw.byte(i + 1))
+            let h2 = hex_val(raw.byte(i + 2))
+            if h1 is .Some(a) && h2 is .Some(b) {
+                out.push_byte((a << 4) | b)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn hex_val(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { .Some(c - '0') }
+    else if c >= 'a' && c <= 'f' { .Some(10 + (c - 'a')) }
+    else if c >= 'A' && c <= 'F' { .Some(10 + (c - 'A')) }
+    else { .None }
+}
+
+priv struct DaemonCache {
+    clean_hits: std.SecureMap<u64, bool>
+    blurred_jpegs: std.SecureMap<u64, Vec<u8>>
+    total_requests: u64
+    total_clean: u64
+    total_blurred: u64
+    cache_hits: u64
+}
+
+priv fn handle_image_bytes(
+    models: OrtModels,
+    raw: [u8],
+    cfg: BlurConfig,
+    mut cache: DaemonCache
+) -> Vec<u8> needs { OrtSys } {
+    cache.total_requests += 1
+    let key = std.hash.xxh64(raw, 0x9e3779b97f4a7c15u64)
+
+    if cache.clean_hits.contains(key) {
+        cache.cache_hits += 1
+        cache.total_clean += 1
+        return build_response("204 No Content", "", "X-Manga-Status: clean\r\nX-Manga-Cache: hit\r\nX-Manga-Total-Ms: 0\r\n", [])
+    }
+    if cache.blurred_jpegs.get_view(key) is .Some(cached_jpg) {
+        cache.cache_hits += 1
+        cache.total_blurred += 1
+        return build_response("200 OK", "image/jpeg", "X-Manga-Status: blurred\r\nX-Manga-Cache: hit\r\nX-Manga-Total-Ms: 0\r\n", cached_jpg.view_of())
+    }
+
+    let t0 = std.perf.now_ns()
+    let res = process_page_bytes(models, raw, cfg) catch {
+        e => {
+            let msg = "{\"error\":\"$e\"}"
+            return build_response("422 Unprocessable Entity", "application/json", "", std.bytes.of_str(msg))
+        }
+    }
+    let total_ms = (std.perf.now_ns() - t0) / 1_000_000
+
+    if res.output_image is .Some(img) {
+        let jpg = image.jpeg_encode(img, cfg.jpeg_quality) catch {
+            e => {
+                let msg = "{\"error\":\"encode failed: $e\"}"
+                return build_response("500 Internal Server Error", "application/json", "", std.bytes.of_str(msg))
+            }
+        }
+        if cache.blurred_jpegs.len() >= 64 {
+            cache.blurred_jpegs.clear()
+        }
+        let resp_headers = "X-Manga-Status: blurred\r\nX-Manga-Cache: miss\r\nX-Manga-Regions: ${res.report.explicit_count}\r\nX-Manga-Total-Ms: ${total_ms}\r\n"
+        let resp = build_response("200 OK", "image/jpeg", resp_headers, jpg.view_of())
+        cache.blurred_jpegs.insert(key, move jpg)
+        cache.total_blurred += 1
+        return resp
+    }
+
+    if cache.clean_hits.len() >= 2048 {
+        cache.clean_hits.clear()
+    }
+    cache.clean_hits.insert(key, true)
+    cache.total_clean += 1
+    let resp_headers = "X-Manga-Status: clean\r\nX-Manga-Cache: miss\r\nX-Manga-Total-Ms: ${total_ms}\r\n"
+    build_response("204 No Content", "", resp_headers, [])
+}
+
+/// Start the live localhost HTTP daemon (`127.0.0.1:<port>`) consumed by the Brave extension.
+pub fn run_http_daemon(
+    models: OrtModels,
+    port: u16,
+    cfg: BlurConfig
+) -> () needs { OrtSys, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+
+    let cache = DaemonCache {
+        clean_hits: std.SecureMap.new()?,
+        blurred_jpegs: std.SecureMap.new()?,
+        total_requests: 0,
+        total_clean: 0,
+        total_blurred: 0,
+        cache_hits: 0
+    }
+
+    std.sys.Stdio.write_out("noramlmanga live daemon listening on http://127.0.0.1:$port\n")?
+    std.sys.Stdio.write_out("Endpoints: GET /health | POST /blur (raw image) | POST /blur-file (local path)\n")?
+
+    loop () {
+        let client = std.sys.Net.accept(listener) catch {
+            std.sys.IoError { .. } => continue()
+        }
+        defer std.sys.Net.close_quiet(move client)
+
+        if read_http_request(client, 32 * 1024 * 1024) is .Some(req) {
+            if req.method == "OPTIONS" {
+                let resp = build_response("204 No Content", "", "", [])
+                send_all(client, resp)
+            } else if req.method == "GET" && req.path == "/health" {
+                let body = "{\"ok\":true,\"engine\":\"noramlmanga-blood\",\"requests\":${cache.total_requests},\"clean\":${cache.total_clean},\"blurred\":${cache.total_blurred},\"cache_hits\":${cache.cache_hits}}"
+                let resp = build_response("200 OK", "application/json", "", std.bytes.of_str(body))
+                send_all(client, resp)
+            } else if req.method == "POST" && req.path == "/blur" {
+                let resp = handle_image_bytes(models, req.body, cfg, mut cache)
+                send_all(client, resp)
+            } else if req.method == "POST" && req.path == "/blur-file" {
+                let raw_path = std.text.from_utf8_lossy(req.body).trim()
+                let clean_path = if raw_path.starts_with("file://") {
+                    percent_decode_path(raw_path[7..raw_path.len()])
+                } else {
+                    percent_decode_path(raw_path)
+                }
+                if !clean_path.starts_with("/") || clean_path.contains("..") || !has_image_ext(clean_path) {
+                    let resp = build_response("400 Bad Request", "application/json", "", std.bytes.of_str("{\"error\":\"invalid image path\"}"))
+                    send_all(client, resp)
+                } else {
+                    let file_res = try std.sys.Fs.read(clean_path)
+                    if file_res is .Ok(bytes) {
+                        let resp = handle_image_bytes(models, bytes, cfg, mut cache)
+                        send_all(client, resp)
+                    } else {
+                        let resp = build_response("404 Not Found", "application/json", "", std.bytes.of_str("{\"error\":\"file not found\"}"))
+                        send_all(client, resp)
+                    }
+                }
+            } else if req.method == "POST" && req.path == "/shutdown" {
+                let resp = build_response("200 OK", "application/json", "", std.bytes.of_str("{\"ok\":true,\"stopping\":true}"))
+                send_all(client, resp)
+                break
+            } else {
+                let resp = build_response("404 Not Found", "application/json", "", std.bytes.of_str("{\"error\":\"not found\"}"))
+                send_all(client, resp)
+            }
+        }
+        continue()
+    }
+}

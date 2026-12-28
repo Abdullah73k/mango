@@ -1,0 +1,30 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    body { width: 260px; margin: 0; padding: 14px; background: #111318; color: #eceef2; font: 13px/1.4 -apple-system, BlinkMacSystemFont, sans-serif; }
+    .row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+    h1 { font-size: 15px; margin: 0; font-weight: 700; }
+    .pill { font-size: 11px; padding: 2px 8px; border-radius: 99px; font-weight: 600; }
+    .ok { background: #173d28; color: #6ef0a4; }
+    .off { background: #3d1c1c; color: #ff8a8a; }
+    .card { background: #1a1d24; border: 1px solid #2a2e37; border-radius: 8px; padding: 10px; margin-bottom: 10px; }
+    button { width: 100%; padding: 8px; border-radius: 8px; border: 0; font-weight: 600; cursor: pointer; }
+    .btn-on { background: #ff5d5d; color: #111; }
+    .btn-off { background: #2a2e37; color: #eceef2; }
+    .muted { color: #9aa1ad; font-size: 11px; margin-top: 8px; }
+    code { color: #ffb347; }
+  </style>
+</head>
+<body>
+  <div class="row">
+    <h1>noramlmanga</h1>
+    <span id="status" class="pill off">Checking…</span>
+  </div>
+  <div class="card" id="stats">Connecting to Blood daemon on 127.0.0.1:7788…</div>
+  <button id="toggle" class="btn-on">Enabled</button>
+  <div class="muted">For local <code>file://</code> readers, enable <b>Allow access to file URLs</b> in <code>brave://extensions</code>.</div>
+  <script src="popup.js"></script>
+</body>
+</html>

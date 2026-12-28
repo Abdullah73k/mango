@@ -1,0 +1,205 @@
+namespace noramlmanga
+
+/// Normalize `deepghs/anime_dbrating` output: [general, sensitive, questionable, explicit].
+/// Handles both already-normalized probabilities in [0, 1] and raw logits cleanly.
+pub fn softmax_dbrating(vals: [f32]) -> GateScore {
+    if vals.len() < 4 {
+        return GateScore { general: 1.0, sensitive: 0.0, questionable: 0.0, explicit: 0.0, risk: 0.0 }
+    }
+    let min_v = std.f32.min(std.f32.min(vals[0], vals[1]), std.f32.min(vals[2], vals[3]))
+    let max_v = std.f32.max(std.f32.max(vals[0], vals[1]), std.f32.max(vals[2], vals[3]))
+    let sum_v = vals[0] + vals[1] + vals[2] + vals[3]
+    let already_probs = min_v >= -0.001 && max_v <= 1.001 && sum_v >= 0.98 && sum_v <= 1.02
+
+    let general: f32 = if already_probs {
+        vals[0]
+    } else {
+        let e0 = std.f32.exp(vals[0] - max_v)
+        let e1 = std.f32.exp(vals[1] - max_v)
+        let e2 = std.f32.exp(vals[2] - max_v)
+        let e3 = std.f32.exp(vals[3] - max_v)
+        e0 / (e0 + e1 + e2 + e3)
+    }
+    let sensitive: f32 = if already_probs {
+        vals[1]
+    } else {
+        let e0 = std.f32.exp(vals[0] - max_v)
+        let e1 = std.f32.exp(vals[1] - max_v)
+        let e2 = std.f32.exp(vals[2] - max_v)
+        let e3 = std.f32.exp(vals[3] - max_v)
+        e1 / (e0 + e1 + e2 + e3)
+    }
+    let questionable: f32 = if already_probs {
+        vals[2]
+    } else {
+        let e0 = std.f32.exp(vals[0] - max_v)
+        let e1 = std.f32.exp(vals[1] - max_v)
+        let e2 = std.f32.exp(vals[2] - max_v)
+        let e3 = std.f32.exp(vals[3] - max_v)
+        e2 / (e0 + e1 + e2 + e3)
+    }
+    let explicit: f32 = if already_probs {
+        vals[3]
+    } else {
+        let e0 = std.f32.exp(vals[0] - max_v)
+        let e1 = std.f32.exp(vals[1] - max_v)
+        let e2 = std.f32.exp(vals[2] - max_v)
+        let e3 = std.f32.exp(vals[3] - max_v)
+        e3 / (e0 + e1 + e2 + e3)
+    }
+    let risk = questionable + explicit + 0.25 * sensitive
+    GateScore { general, sensitive, questionable, explicit, risk }
+}
+
+priv fn booru_explicit_kind(cls_id: u64) -> Option<RegionKind> {
+    // deepghs/booru_yolo yolov8s_aa11 labels:
+    // 0:head, 1:bust(clothed), 2:boob(bare), 3:shld(clothed), 4:sideb(bare),
+    // 5:belly, 6:nopan(bare crotch), 7:butt(clothed), 8:ass(bare buttocks),
+    // 9:split, 10:sprd(bare crotch spread), 11:vsplt, 12:vsprd(bare crotch spread)
+    match cls_id {
+        2 => .Some(.Breasts)
+        4 => .Some(.SideBoob)
+        6 | 10 | 12 => .Some(.Crotch)
+        8 => .Some(.Buttocks)
+        _ => .None
+    }
+}
+
+priv fn manga109_kind(cls_id: u64) -> Option<RegionKind> {
+    // deepghs/manga109_yolo v2023.12.07_n_yv11 labels: ["body", "face", "frame", "text"]
+    match cls_id {
+        1 => .Some(.Face)
+        2 => .Some(.Frame)
+        3 => .Some(.Text)
+        _ => .None
+    }
+}
+
+/// Class-aware (or global when `same_kind_only` is false) Non-Maximum Suppression.
+pub fn nms_boxes(move dets: Vec<DetBox>, iou_thresh: f32, same_kind_only: bool) -> Vec<DetBox> {
+    dets.sort_by { a, b =>
+        if b.conf > a.conf { .Greater } else if b.conf < a.conf { .Less } else { .Equal }
+    }
+    let kept: Vec<DetBox> = []
+    for i in 0..dets.len() {
+        let cand = dets[i]
+        let suppressed = for j in 0..kept.len() {
+            let prev = kept[j]
+            if (!same_kind_only || prev.kind == cand.kind) && rect_iou(prev.rect, cand.rect) > iou_thresh {
+                break true
+            }
+        } else {
+            false
+        }
+        if !suppressed {
+            kept.push(cand)
+        }
+    }
+    kept
+}
+
+/// Parse YOLOv8/11 `[1, 4+C, N]` (or `[1, N, 4+C]`) output for `booru_s_aa11` explicit anatomy.
+pub fn parse_booru_explicit(
+    raw: [f32],
+    d1: u64,
+    d2: u64,
+    scale: f32,
+    dx: f32,
+    dy: f32,
+    img_w: f32,
+    img_h: f32,
+    conf_thresh: f32
+) -> Vec<DetBox> {
+    let channels_first = d1 <= 100 && d2 > d1
+    let n_anchors = if channels_first { d2 } else { d1 }
+    let stride = if channels_first { d1 } else { d2 }
+    if stride <= 4 || n_anchors == 0 { return [] }
+    let n_classes = stride - 4
+    let inv_scale = 1.0 / scale
+    let cands: Vec<DetBox> = []
+
+    for a in 0..n_anchors {
+        let best_cls: u64 = 0
+        let best_score: f32 = 0.0
+        for c in 0..n_classes {
+            let score = if channels_first {
+                raw[(4 + c) * n_anchors + a]
+            } else {
+                raw[a * stride + (4 + c)]
+            }
+            if score > best_score {
+                best_score = score
+                best_cls = c
+            }
+        }
+        if best_score >= conf_thresh {
+            if booru_explicit_kind(best_cls) is .Some(kind) {
+                let cx = if channels_first { raw[a] } else { raw[a * stride] }
+                let cy = if channels_first { raw[n_anchors + a] } else { raw[a * stride + 1] }
+                let bw = if channels_first { raw[2 * n_anchors + a] } else { raw[a * stride + 2] }
+                let bh = if channels_first { raw[3 * n_anchors + a] } else { raw[a * stride + 3] }
+                let x1 = std.f32.clamp((cx - bw * 0.5 - dx) * inv_scale, 0.0, img_w)
+                let y1 = std.f32.clamp((cy - bh * 0.5 - dy) * inv_scale, 0.0, img_h)
+                let x2 = std.f32.clamp((cx + bw * 0.5 - dx) * inv_scale, 0.0, img_w)
+                let y2 = std.f32.clamp((cy + bh * 0.5 - dy) * inv_scale, 0.0, img_h)
+                if x2 > x1 + 2.0 && y2 > y1 + 2.0 {
+                    cands.push(DetBox { kind, conf: best_score, rect: Rect { x1, y1, x2, y2 } })
+                }
+            }
+        }
+    }
+    nms_boxes(move cands, 0.45, true)
+}
+
+/// Parse `deepghs/manga109_yolo` output into Face, Frame, and Text detections.
+pub fn parse_manga109(
+    raw: [f32],
+    d1: u64,
+    d2: u64,
+    scale: f32,
+    dx: f32,
+    dy: f32,
+    img_w: f32,
+    img_h: f32,
+    conf_thresh: f32
+) -> Vec<DetBox> {
+    let channels_first = d1 <= 100 && d2 > d1
+    let n_anchors = if channels_first { d2 } else { d1 }
+    let stride = if channels_first { d1 } else { d2 }
+    if stride <= 4 || n_anchors == 0 { return [] }
+    let n_classes = stride - 4
+    let inv_scale = 1.0 / scale
+    let cands: Vec<DetBox> = []
+
+    for a in 0..n_anchors {
+        let best_cls: u64 = 0
+        let best_score: f32 = 0.0
+        for c in 0..n_classes {
+            let score = if channels_first {
+                raw[(4 + c) * n_anchors + a]
+            } else {
+                raw[a * stride + (4 + c)]
+            }
+            if score > best_score {
+                best_score = score
+                best_cls = c
+            }
+        }
+        if best_score >= conf_thresh {
+            if manga109_kind(best_cls) is .Some(kind) {
+                let cx = if channels_first { raw[a] } else { raw[a * stride] }
+                let cy = if channels_first { raw[n_anchors + a] } else { raw[a * stride + 1] }
+                let bw = if channels_first { raw[2 * n_anchors + a] } else { raw[a * stride + 2] }
+                let bh = if channels_first { raw[3 * n_anchors + a] } else { raw[a * stride + 3] }
+                let x1 = std.f32.clamp((cx - bw * 0.5 - dx) * inv_scale, 0.0, img_w)
+                let y1 = std.f32.clamp((cy - bh * 0.5 - dy) * inv_scale, 0.0, img_h)
+                let x2 = std.f32.clamp((cx + bw * 0.5 - dx) * inv_scale, 0.0, img_w)
+                let y2 = std.f32.clamp((cy + bh * 0.5 - dy) * inv_scale, 0.0, img_h)
+                if x2 > x1 + 2.0 && y2 > y1 + 2.0 {
+                    cands.push(DetBox { kind, conf: best_score, rect: Rect { x1, y1, x2, y2 } })
+                }
+            }
+        }
+    }
+    nms_boxes(move cands, 0.45, true)
+}

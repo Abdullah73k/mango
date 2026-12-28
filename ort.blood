@@ -1,0 +1,233 @@
+namespace noramlmanga
+
+/// Foreign C shim wrapping ONNX Runtime (`c/ort_shim.c`), using flat `@ptr` slices and
+/// opaque `u64` session handles so Blood code requires zero `std.Unsafe`.
+pub extern service OrtSys {
+    fn open(model_path: std.ffi.CStr, intra_threads: i32) -> u64 = "ort_shim_open";
+    fn close(handle: u64) -> () = "ort_shim_close";
+    fn run_f32(
+        handle: u64,
+        @ptr in_data: [f32],
+        in_len: u64,
+        d0: i64,
+        d1: i64,
+        d2: i64,
+        d3: i64,
+        @ptr mut out_data: [f32],
+        out_cap: u64,
+        mut out_len: u64,
+        mut out_d0: i64,
+        mut out_d1: i64,
+        mut out_d2: i64
+    ) -> i32 = "ort_shim_run_f32";
+    fn run_ogkalu(
+        handle: u64,
+        @ptr img_data: [f32],
+        img_len: u64,
+        orig_w: i64,
+        orig_h: i64,
+        @ptr mut out_labels: [i64],
+        @ptr mut out_boxes: [f32],
+        @ptr mut out_scores: [f32],
+        max_dets: u64,
+        mut out_count: u64
+    ) -> i32 = "ort_shim_run_ogkalu";
+}
+
+@derive(Copy)
+pub struct OrtModels {
+    pub dbrating: u64
+    pub booru: u64
+    pub manga109: u64
+    pub ogkalu: u64
+}
+
+priv fn open_model_file(path: str, threads: i32) -> u64 needs { OrtSys } fails { PipelineError } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => fail PipelineError.BadPath { detail: path.clone() }
+        }
+        let h = OrtSys.open(cpath, threads)
+        if h == 0 {
+            fail PipelineError.ModelLoad { path: path.clone() }
+        }
+        h
+    }
+}
+
+pub fn load_ort_models(paths: ModelPaths, threads: i32) -> OrtModels needs { OrtSys } fails { PipelineError } {
+    let dbr = open_model_file(paths.dbrating, threads)?
+    let booru = open_model_file(paths.booru, threads) catch {
+        e => { OrtSys.close(dbr); fail e }
+    }
+    let m109 = open_model_file(paths.manga109, threads) catch {
+        e => { OrtSys.close(booru); OrtSys.close(dbr); fail e }
+    }
+    let og = if paths.ogkalu.is_empty() {
+        0u64
+    } else {
+        open_model_file(paths.ogkalu, threads) catch {
+            PipelineError.ModelLoad { .. } | PipelineError.BadPath { .. } => 0u64
+            e => { OrtSys.close(m109); OrtSys.close(booru); OrtSys.close(dbr); fail e }
+        }
+    }
+    OrtModels { dbrating: dbr, booru, manga109: m109, ogkalu: og }
+}
+
+pub fn close_ort_models(m: OrtModels) needs { OrtSys } {
+    if m.ogkalu != 0 { OrtSys.close(m.ogkalu) }
+    if m.manga109 != 0 { OrtSys.close(m.manga109) }
+    if m.booru != 0 { OrtSys.close(m.booru) }
+    if m.dbrating != 0 { OrtSys.close(m.dbrating) }
+}
+
+pub fn infer_gatekeeper(handle: u64, img: image.Image) -> GateScore needs { OrtSys } fails { PipelineError } {
+    let tensor = prep_imagenet_square(img, 384)
+    let in_len = tensor.len()
+    let out: Vec<f32> = Vec.filled(16, 0.0f32)
+    let out_cap = out.len()
+    let out_len: u64 = 0
+    let d0: i64 = 0
+    let d1: i64 = 0
+    let d2: i64 = 0
+    let rc = OrtSys.run_f32(
+        handle,
+        tensor.view_of(),
+        in_len,
+        1, 3, 384, 384,
+        mut out.view_of_mut(),
+        out_cap,
+        mut out_len,
+        mut d0,
+        mut d1,
+        mut d2
+    )
+    if rc != 0 {
+        fail PipelineError.Inference { stage: "anime_dbrating", code: rc }
+    }
+    softmax_dbrating(out.view_of()[0..out_len])
+}
+
+pub fn infer_booru(handle: u64, img: image.Image, conf_thresh: f32) -> Vec<DetBox> needs { OrtSys } fails { PipelineError } {
+    let lb = prep_yolo_letterbox(img, 640)
+    let in_len = lb.data.len()
+    let out: Vec<f32> = Vec.filled(30 * 8400 + 64, 0.0f32)
+    let out_cap = out.len()
+    let out_len: u64 = 0
+    let d0: i64 = 0
+    let d1: i64 = 0
+    let d2: i64 = 0
+    let rc = OrtSys.run_f32(
+        handle,
+        lb.data.view_of(),
+        in_len,
+        1, 3, 640, 640,
+        mut out.view_of_mut(),
+        out_cap,
+        mut out_len,
+        mut d0,
+        mut d1,
+        mut d2
+    )
+    if rc != 0 {
+        fail PipelineError.Inference { stage: "booru_s_aa11", code: rc }
+    }
+    parse_booru_explicit(
+        out.view_of()[0..out_len],
+        d1.to_u64(),
+        d2.to_u64(),
+        lb.scale,
+        lb.dx,
+        lb.dy,
+        img.w.to_f32(),
+        img.h.to_f32(),
+        conf_thresh
+    )
+}
+
+pub fn infer_manga109(handle: u64, img: image.Image, conf_thresh: f32) -> Vec<DetBox> needs { OrtSys } fails { PipelineError } {
+    let lb = prep_yolo_letterbox(img, 640)
+    let in_len = lb.data.len()
+    let out: Vec<f32> = Vec.filled(8 * 8400 + 64, 0.0f32)
+    let out_cap = out.len()
+    let out_len: u64 = 0
+    let d0: i64 = 0
+    let d1: i64 = 0
+    let d2: i64 = 0
+    let rc = OrtSys.run_f32(
+        handle,
+        lb.data.view_of(),
+        in_len,
+        1, 3, 640, 640,
+        mut out.view_of_mut(),
+        out_cap,
+        mut out_len,
+        mut d0,
+        mut d1,
+        mut d2
+    )
+    if rc != 0 {
+        fail PipelineError.Inference { stage: "manga109_yolo", code: rc }
+    }
+    parse_manga109(
+        out.view_of()[0..out_len],
+        d1.to_u64(),
+        d2.to_u64(),
+        lb.scale,
+        lb.dx,
+        lb.dy,
+        img.w.to_f32(),
+        img.h.to_f32(),
+        conf_thresh
+    )
+}
+
+pub fn infer_ogkalu_bubbles(handle: u64, img: image.Image, conf_thresh: f32) -> Vec<DetBox> needs { OrtSys } fails { PipelineError } {
+    if handle == 0 { return [] }
+    let tensor = prep_resize_01(img, 640)
+    let in_len = tensor.len()
+    let max_dets: u64 = 300
+    let labels: Vec<i64> = Vec.filled(max_dets, 0i64)
+    let boxes: Vec<f32> = Vec.filled(max_dets * 4, 0.0f32)
+    let scores: Vec<f32> = Vec.filled(max_dets, 0.0f32)
+    let count: u64 = 0
+    let rc = OrtSys.run_ogkalu(
+        handle,
+        tensor.view_of(),
+        in_len,
+        img.w.to_i64(),
+        img.h.to_i64(),
+        mut labels.view_of_mut(),
+        mut boxes.view_of_mut(),
+        mut scores.view_of_mut(),
+        max_dets,
+        mut count
+    )
+    if rc != 0 {
+        fail PipelineError.Inference { stage: "ogkalu_bubbles", code: rc }
+    }
+    let out: Vec<DetBox> = []
+    let w_f = img.w.to_f32()
+    let h_f = img.h.to_f32()
+    for i in 0..count {
+        let sc = scores[i]
+        if sc < conf_thresh { continue }
+        let cls = labels[i]
+        let kind: Option<RegionKind> = match cls {
+            0 => .Some(.Bubble)
+            1 | 2 => .Some(.Text)
+            _ => .None
+        }
+        if kind is .Some(k) {
+            let b = i * 4
+            let x1 = std.f32.clamp(boxes[b], 0.0, w_f)
+            let y1 = std.f32.clamp(boxes[b + 1], 0.0, h_f)
+            let x2 = std.f32.clamp(boxes[b + 2], 0.0, w_f)
+            let y2 = std.f32.clamp(boxes[b + 3], 0.0, h_f)
+            if x2 > x1 + 4.0 && y2 > y1 + 4.0 {
+                out.push(DetBox { kind: k, conf: sc, rect: Rect { x1, y1, x2, y2 } })
+            }
+        }
+    }
+    out
+}

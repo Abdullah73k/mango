@@ -1,0 +1,26 @@
+{
+  "manifest_version": 3,
+  "name": "noramlmanga — Live Manga Blur",
+  "version": "0.1.0",
+  "description": "Live local selective blurring of explicit manga body parts powered by the native Blood engine.",
+  "permissions": ["storage"],
+  "host_permissions": [
+    "<all_urls>",
+    "http://127.0.0.1:7788/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "noramlmanga",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>", "file://*/*"],
+      "css": ["anti-fouc.css"],
+      "js": ["content.js"],
+      "run_at": "document_start"
+    }
+  ]
+}

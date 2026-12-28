@@ -1,0 +1,77 @@
+namespace noramlmanga
+
+test "softmax_dbrating handles both probabilities and raw logits" {
+    let safe_probs: [f32; 4] = [0.92, 0.05, 0.02, 0.01]
+    let sp = softmax_dbrating(safe_probs)
+    assert sp.general > 0.90
+    assert sp.risk < 0.05
+
+    let ecchi_probs: [f32; 4] = [0.08, 0.16, 0.56, 0.20]
+    let ep = softmax_dbrating(ecchi_probs)
+    assert ep.questionable > 0.55
+    assert ep.risk > 0.78
+
+    let safe_logits: [f32; 4] = [4.0, 0.2, -2.0, -3.0]
+    let safe = softmax_dbrating(safe_logits)
+    assert safe.general > 0.95
+    assert safe.risk < 0.05
+
+    let ecchi_logits: [f32; 4] = [-1.5, 0.0, 2.2, 0.8]
+    let ecchi = softmax_dbrating(ecchi_logits)
+    assert ecchi.questionable > 0.65
+    assert ecchi.risk > 0.80
+}
+
+test "nms keeps separate breasts and crotch without merging across torso" {
+    let dets: Vec<DetBox> = [
+        DetBox { kind: .Breasts, conf: 0.92, rect: Rect { x1: 100.0, y1: 100.0, x2: 240.0, y2: 220.0 } },
+        DetBox { kind: .Breasts, conf: 0.70, rect: Rect { x1: 105.0, y1: 104.0, x2: 238.0, y2: 218.0 } },
+        DetBox { kind: .Crotch, conf: 0.91, rect: Rect { x1: 110.0, y1: 360.0, x2: 245.0, y2: 500.0 } }
+    ]
+    let kept = nms_boxes(move dets, 0.45, true)
+    assert kept.len() == 2
+    assert kept[0].kind == .Breasts
+    assert kept[1].kind == .Crotch
+}
+
+test "selective blur blurs explicit region while preserving speech bubble and torso gap" {
+    // 120x160 checkerboard pattern so blur measurably lowers local contrast
+    let w: u32 = 120
+    let h: u32 = 160
+    let px: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4, 255u8)
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            let v: u8 = if ((x / 2) + (y / 2)) % 2 == 0 { 0u8 } else { 255u8 }
+            px[idx] = v
+            px[idx + 1] = v
+            px[idx + 2] = v
+            px[idx + 3] = 255u8
+        }
+    }
+    let img = image.Image { w, h, pixels: move px }
+    let explicit: Vec<DetBox> = [
+        DetBox { kind: .Breasts, conf: 0.90, rect: Rect { x1: 20.0, y1: 20.0, x2: 90.0, y2: 65.0 } },
+        DetBox { kind: .Crotch, conf: 0.90, rect: Rect { x1: 20.0, y1: 110.0, x2: 90.0, y2: 150.0 } }
+    ]
+    // Speech bubble overlapping right side of the breasts box
+    let shields: Vec<DetBox> = [
+        DetBox { kind: .Bubble, conf: 0.97, rect: Rect { x1: 60.0, y1: 20.0, x2: 110.0, y2: 65.0 } }
+    ]
+
+    let out = apply_selective_blur(img, explicit.view_of(), shields.view_of(), 8)
+
+    // 1. Center of unshielded breasts (40, 42) must be smoothed toward mid-gray (~127)
+    let breast_px = out.pixels[(42u64 * 120 + 40) * 4]
+    assert breast_px > 60 && breast_px < 195
+
+    // 2. Torso gap between breasts and crotch (50, 88) must stay crisp original (0 or 255)
+    let torso_orig = img.pixels[(88u64 * 120 + 50) * 4]
+    let torso_out = out.pixels[(88u64 * 120 + 50) * 4]
+    assert torso_out == torso_orig
+
+    // 3. Center of overlapping speech bubble (85, 42) must stay crisp original
+    let bubble_orig = img.pixels[(42u64 * 120 + 85) * 4]
+    let bubble_out = out.pixels[(42u64 * 120 + 85) * 4]
+    assert bubble_out == bubble_orig
+}

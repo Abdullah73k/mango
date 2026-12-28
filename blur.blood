@@ -1,0 +1,251 @@
+namespace noramlmanga
+
+priv fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Fast O(W*H) horizontal box blur pass on RGBA8 buffer using sliding-window running sums.
+priv fn box_blur_h(src: [u8], mut dst: [u8], w: u32, h: u32, radius: u32) {
+    if radius == 0 || w == 0 || h == 0 {
+        for i in 0..src.len() { dst[i] = src[i] }
+        return
+    }
+    let wi = w.to_i64()
+    let r = radius.to_i64()
+    let win = (2 * r + 1).to_u64()
+    let wu = w.to_u64()
+
+    for y in 0..h {
+        let row = y.to_u64() * wu * 4
+        let sr: u64 = 0
+        let sg: u64 = 0
+        let sb: u64 = 0
+
+        // Seed initial window [-r .. +r] around x = 0
+        for k in 0..(2 * radius + 1) {
+            let sx = clamp_i64(k.to_i64() - r, 0, wi - 1).to_u64()
+            let off = row + sx * 4
+            sr += src[off].to_u64()
+            sg += src[off + 1].to_u64()
+            sb += src[off + 2].to_u64()
+        }
+
+        for x in 0..w {
+            let doff = row + x.to_u64() * 4
+            dst[doff] = (sr / win).to_u8()
+            dst[doff + 1] = (sg / win).to_u8()
+            dst[doff + 2] = (sb / win).to_u8()
+            dst[doff + 3] = src[doff + 3]
+
+            let xi = x.to_i64()
+            let left_x = clamp_i64(xi - r, 0, wi - 1).to_u64()
+            let right_x = clamp_i64(xi + r + 1, 0, wi - 1).to_u64()
+            let loff = row + left_x * 4
+            let roff = row + right_x * 4
+            sr = sr + src[roff].to_u64() - src[loff].to_u64()
+            sg = sg + src[roff + 1].to_u64() - src[loff + 1].to_u64()
+            sb = sb + src[roff + 2].to_u64() - src[loff + 2].to_u64()
+        }
+    }
+}
+
+/// Fast O(W*H) vertical box blur pass on RGBA8 buffer using sliding-window running sums.
+priv fn box_blur_v(src: [u8], mut dst: [u8], w: u32, h: u32, radius: u32) {
+    if radius == 0 || w == 0 || h == 0 {
+        for i in 0..src.len() { dst[i] = src[i] }
+        return
+    }
+    let hi = h.to_i64()
+    let r = radius.to_i64()
+    let win = (2 * r + 1).to_u64()
+    let wu = w.to_u64()
+    let stride = wu * 4
+
+    for x in 0..w {
+        let col = x.to_u64() * 4
+        let sr: u64 = 0
+        let sg: u64 = 0
+        let sb: u64 = 0
+
+        for k in 0..(2 * radius + 1) {
+            let sy = clamp_i64(k.to_i64() - r, 0, hi - 1).to_u64()
+            let off = sy * stride + col
+            sr += src[off].to_u64()
+            sg += src[off + 1].to_u64()
+            sb += src[off + 2].to_u64()
+        }
+
+        for y in 0..h {
+            let doff = y.to_u64() * stride + col
+            dst[doff] = (sr / win).to_u8()
+            dst[doff + 1] = (sg / win).to_u8()
+            dst[doff + 2] = (sb / win).to_u8()
+            dst[doff + 3] = src[doff + 3]
+
+            let yi = y.to_i64()
+            let top_y = clamp_i64(yi - r, 0, hi - 1).to_u64()
+            let bot_y = clamp_i64(yi + r + 1, 0, hi - 1).to_u64()
+            let toff = top_y * stride + col
+            let boff = bot_y * stride + col
+            sr = sr + src[boff].to_u64() - src[toff].to_u64()
+            sg = sg + src[boff + 1].to_u64() - src[toff + 1].to_u64()
+            sb = sb + src[boff + 2].to_u64() - src[toff + 2].to_u64()
+        }
+    }
+}
+
+/// 3-pass separable box blur approximating a Gaussian blur (O(W*H) regardless of radius).
+pub fn gaussian_blur_rgba(src: [u8], w: u32, h: u32, radius: u32) -> Vec<u8> {
+    let n = src.len()
+    let a: Vec<u8> = Vec.filled(n, 255u8)
+    let b: Vec<u8> = Vec.filled(n, 255u8)
+    for i in 0..n { a[i] = src[i] }
+    if radius == 0 || w == 0 || h == 0 {
+        return a
+    }
+    // 3 passes with box radius ~0.72*r gives smooth Gaussian falloff
+    let r = if radius < 2 { 1 } else { (radius * 72) / 100 }
+    for _pass in 0..3 {
+        box_blur_h(a.view_of(), mut b.view_of_mut(), w, h, r)
+        box_blur_v(b.view_of(), mut a.view_of_mut(), w, h, r)
+    }
+    a
+}
+
+/// Evaluate soft superellipse (p=3) alpha in [0, 1] for an explicit region.
+/// Slightly expanded (1.06x) so corners of curved breasts/buttocks stay covered without merging across the torso.
+priv fn superellipse_alpha(px: f32, py: f32, r: Rect) -> f32 {
+    let cx = (r.x1 + r.x2) * 0.5
+    let cy = (r.y1 + r.y2) * 0.5
+    let rx = std.f32.max(8.0, (r.x2 - r.x1) * 0.54)
+    let ry = std.f32.max(8.0, (r.y2 - r.y1) * 0.54)
+    let nx = std.f32.abs(px - cx) / rx
+    let ny = std.f32.abs(py - cy) / ry
+    if nx > 1.25 || ny > 1.25 { return 0.0 }
+    // p = 3 superellipse distance: d = (nx^3 + ny^3)^(1/3)
+    let d3 = nx * nx * nx + ny * ny * ny
+    let d = std.f32.cbrt(d3)
+    // Solid core inside d <= 0.78, smooth feathered transition out to d = 1.15
+    1.0 - std.f32.smoothstep(0.78, 1.15, d)
+}
+
+/// Evaluate keep-clear protection alpha in [0, 1] for speech bubbles (oval), text boxes, and faces.
+priv fn shield_alpha(px: f32, py: f32, det: DetBox) -> f32 {
+    let r = det.rect
+    match det.kind {
+        .Bubble => {
+            // Speech bubbles are oval/rounded — protect the full oval with soft 5px border
+            let cx = (r.x1 + r.x2) * 0.5
+            let cy = (r.y1 + r.y2) * 0.5
+            let rx = std.f32.max(6.0, (r.x2 - r.x1) * 0.50 + 4.0)
+            let ry = std.f32.max(6.0, (r.y2 - r.y1) * 0.50 + 4.0)
+            let nx = std.f32.abs(px - cx) / rx
+            let ny = std.f32.abs(py - cy) / ry
+            if nx > 1.12 || ny > 1.12 { return 0.0 }
+            let d = std.f32.cbrt(nx * nx * nx + ny * ny * ny)
+            1.0 - std.f32.smoothstep(0.88, 1.06, d)
+        }
+        .Text => {
+            // Protect text lines tightly with 6px padding and 4px feather
+            let pad: f32 = 6.0
+            let dx = std.f32.max(std.f32.max((r.x1 - pad) - px, px - (r.x2 + pad)), 0.0)
+            let dy = std.f32.max(std.f32.max((r.y1 - pad) - py, py - (r.y2 + pad)), 0.0)
+            let dist = std.f32.sqrt(dx * dx + dy * dy)
+            1.0 - std.f32.smoothstep(0.0, 5.0, dist)
+        }
+        .Face => {
+            // Protect character faces (slightly inset so exposed chest right below chin still blurs)
+            let cx = (r.x1 + r.x2) * 0.5
+            let cy = (r.y1 + r.y2) * 0.5
+            let rx = std.f32.max(6.0, (r.x2 - r.x1) * 0.44)
+            let ry = std.f32.max(6.0, (r.y2 - r.y1) * 0.44)
+            let nx = (px - cx) / rx
+            let ny = (py - cy) / ry
+            let d = std.f32.sqrt(nx * nx + ny * ny)
+            1.0 - std.f32.smoothstep(0.82, 1.05, d)
+        }
+        _ => 0.0
+    }
+}
+
+/// Apply localized feathered blur to `img` ONLY over `explicit_regions`,
+/// while keeping `shields` (speech bubbles, text, faces) and unflagged torso gaps sharp.
+pub fn apply_selective_blur(
+    img: image.Image,
+    explicit_regions: [DetBox],
+    shields: [DetBox],
+    radius: u32
+) -> image.Image {
+    let w = img.w
+    let h = img.h
+    if explicit_regions.len() == 0 || w == 0 || h == 0 {
+        return img.clone()
+    }
+
+    // Compute union bounding box of all explicit regions (+ blur margin) so we ONLY blur the active crop!
+    let min_x: f32 = w.to_f32()
+    let min_y: f32 = h.to_f32()
+    let max_x: f32 = 0.0
+    let max_y: f32 = 0.0
+    for i in 0..explicit_regions.len() {
+        let r = explicit_regions[i].rect
+        let pad_x = r.width() * 0.25 + radius.to_f32() * 2.5
+        let pad_y = r.height() * 0.25 + radius.to_f32() * 2.5
+        min_x = std.f32.min(min_x, r.x1 - pad_x)
+        min_y = std.f32.min(min_y, r.y1 - pad_y)
+        max_x = std.f32.max(max_x, r.x2 + pad_x)
+        max_y = std.f32.max(max_y, r.y2 + pad_y)
+    }
+    let bx0 = std.f32.clamp(std.f32.floor(min_x), 0.0, w.to_f32()).to_u32()
+    let by0 = std.f32.clamp(std.f32.floor(min_y), 0.0, h.to_f32()).to_u32()
+    let bx1 = std.f32.clamp(std.f32.ceil(max_x), 0.0, w.to_f32()).to_u32()
+    let by1 = std.f32.clamp(std.f32.ceil(max_y), 0.0, h.to_f32()).to_u32()
+    if bx1 <= bx0 || by1 <= by0 {
+        return img.clone()
+    }
+
+    let cw = bx1 - bx0
+    let ch = by1 - by0
+    let roi = crop_rgba(img, Rect { x1: bx0.to_f32(), y1: by0.to_f32(), x2: bx1.to_f32(), y2: by1.to_f32() })
+    let blurred_roi = gaussian_blur_rgba(roi.pixels.view_of(), cw, ch, radius)
+
+    let out = img.pixels.clone()
+    let wu = w.to_u64()
+    let cwu = cw.to_u64()
+    let src = img.pixels.view_of()
+
+    for ry in 0..ch {
+        let py_u = by0 + ry
+        let py = py_u.to_f32() + 0.5
+        let dst_row = py_u.to_u64() * wu * 4
+        let roi_row = ry.to_u64() * cwu * 4
+        for rx in 0..cw {
+            let px_u = bx0 + rx
+            let px = px_u.to_f32() + 0.5
+
+            let m: f32 = 0.0
+            for k in 0..explicit_regions.len() {
+                let a = superellipse_alpha(px, py, explicit_regions[k].rect)
+                if a > m { m = a }
+            }
+            if m <= 0.002 { continue }
+
+            let prot: f32 = 0.0
+            for s in 0..shields.len() {
+                let p = shield_alpha(px, py, shields[s])
+                if p > prot { prot = p }
+            }
+            let alpha = std.f32.clamp(m * (1.0 - prot), 0.0, 1.0)
+            if alpha <= 0.002 { continue }
+
+            let doff = dst_row + px_u.to_u64() * 4
+            let roff = roi_row + rx.to_u64() * 4
+            let inv = 1.0 - alpha
+            out[doff] = std.f32.clamp(blurred_roi[roff].to_f32() * alpha + src[doff].to_f32() * inv, 0.0, 255.0).to_u8()
+            out[doff + 1] = std.f32.clamp(blurred_roi[roff + 1].to_f32() * alpha + src[doff + 1].to_f32() * inv, 0.0, 255.0).to_u8()
+            out[doff + 2] = std.f32.clamp(blurred_roi[roff + 2].to_f32() * alpha + src[doff + 2].to_f32() * inv, 0.0, 255.0).to_u8()
+        }
+    }
+
+    image.Image { w, h, pixels: move out }
+}

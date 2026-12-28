@@ -1,0 +1,9 @@
+/* Zero-FOUC shield: only hides unscanned candidate manga images while protection is active. */
+html[data-nm-active="1"] img:not([data-nm="done"]):not([data-nm="skip"]) {
+  opacity: 0 !important;
+}
+
+html[data-nm-active="1"] img[data-nm="done"] {
+  opacity: 1 !important;
+  transition: opacity 75ms ease-out;
+}

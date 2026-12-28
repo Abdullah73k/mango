@@ -1,0 +1,171 @@
+namespace noramlmanga
+
+pub struct LetterboxTensor {
+    pub data: Vec<f32>
+    pub scale: f32
+    pub dx: f32
+    pub dy: f32
+    pub size: u32
+}
+
+priv fn sample_rgb_area(pixels: [u8], w: u32, h: u32, sx0: f32, sy0: f32, sx1: f32, sy1: f32) -> (f32, f32, f32) {
+    let fw = w.to_f32()
+    let fh = h.to_f32()
+    let cx0 = std.f32.clamp(sx0, 0.0, fw - 1.0)
+    let cy0 = std.f32.clamp(sy0, 0.0, fh - 1.0)
+    let cx1 = std.f32.clamp(sx1, cx0 + 1.0, fw)
+    let cy1 = std.f32.clamp(sy1, cy0 + 1.0, fh)
+
+    let ix0 = std.f32.floor(cx0).to_u32()
+    let iy0 = std.f32.floor(cy0).to_u32()
+    let ix1_raw = std.f32.ceil(cx1).to_u32()
+    let iy1_raw = std.f32.ceil(cy1).to_u32()
+    let ix1 = if ix1_raw > w { w } else if ix1_raw <= ix0 { ix0 + 1 } else { ix1_raw }
+    let iy1 = if iy1_raw > h { h } else if iy1_raw <= iy0 { iy0 + 1 } else { iy1_raw }
+
+    let sr: f32 = 0.0
+    let sg: f32 = 0.0
+    let sb: f32 = 0.0
+    let cnt: u32 = 0
+    let wu = w.to_u64()
+    for y in iy0..iy1 {
+        let row = y.to_u64() * wu * 4
+        for x in ix0..ix1 {
+            let off = row + x.to_u64() * 4
+            sr += pixels[off].to_f32()
+            sg += pixels[off + 1].to_f32()
+            sb += pixels[off + 2].to_f32()
+            cnt += 1
+        }
+    }
+    let inv = if cnt > 0 { 1.0 / cnt.to_f32() } else { 1.0 }
+    (sr * inv, sg * inv, sb * inv)
+}
+
+/// Square white-padded anti-aliased NCHW f32 tensor in [0, 1] for Stage 0 (`anime_dbrating`, 384x384).
+pub fn prep_imagenet_square(img: image.Image, size: u32) -> Vec<f32> {
+    let w = img.w
+    let h = img.h
+    let side = if w > h { w } else { h }
+    let ox = ((side - w) / 2).to_f32()
+    let oy = ((side - h) / 2).to_f32()
+    let step = side.to_f32() / size.to_f32()
+    let plane = size.to_u64() * size.to_u64()
+    let out: Vec<f32> = Vec.filled(plane * 3, 1.0f32)
+    let inv255: f32 = 1.0 / 255.0
+
+    let pixels = img.pixels.view_of()
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    for y in 0..size {
+        let sy0 = y.to_f32() * step - oy
+        let sy1 = (y + 1).to_f32() * step - oy
+        let row_off = y.to_u64() * size.to_u64()
+        for x in 0..size {
+            let sx0 = x.to_f32() * step - ox
+            let sx1 = (x + 1).to_f32() * step - ox
+            if sx1 <= 0.0 || sy1 <= 0.0 || sx0 >= wf || sy0 >= hf {
+                continue
+            }
+            let rgb = sample_rgb_area(pixels, w, h, sx0, sy0, sx1, sy1)
+            let idx = row_off + x.to_u64()
+            out[idx] = rgb.0 * inv255
+            out[plane + idx] = rgb.1 * inv255
+            out[plane * 2 + idx] = rgb.2 * inv255
+        }
+    }
+    out
+}
+
+/// Aspect-preserving gray (114) anti-aliased letterbox NCHW f32 tensor in [0, 1] for YOLO detectors.
+pub fn prep_yolo_letterbox(img: image.Image, size: u32) -> LetterboxTensor {
+    let w = img.w
+    let h = img.h
+    let sz_f = size.to_f32()
+    let scale = std.f32.min(sz_f / w.to_f32(), sz_f / h.to_f32())
+    let nw = std.f32.round(w.to_f32() * scale).to_u32()
+    let nh = std.f32.round(h.to_f32() * scale).to_u32()
+    let dx_u = (size - nw) / 2
+    let dy_u = (size - nh) / 2
+    let dx = dx_u.to_f32()
+    let dy = dy_u.to_f32()
+
+    let plane = size.to_u64() * size.to_u64()
+    let pad_val: f32 = 114.0 / 255.0
+    let out: Vec<f32> = Vec.filled(plane * 3, pad_val)
+    let inv_scale = 1.0 / scale
+    let inv255: f32 = 1.0 / 255.0
+    let pixels = img.pixels.view_of()
+
+    for y in 0..nh {
+        let sy0 = y.to_f32() * inv_scale
+        let sy1 = (y + 1).to_f32() * inv_scale
+        let dst_y = (dy_u + y).to_u64() * size.to_u64()
+        for x in 0..nw {
+            let sx0 = x.to_f32() * inv_scale
+            let sx1 = (x + 1).to_f32() * inv_scale
+            let rgb = sample_rgb_area(pixels, w, h, sx0, sy0, sx1, sy1)
+            let idx = dst_y + (dx_u + x).to_u64()
+            out[idx] = rgb.0 * inv255
+            out[plane + idx] = rgb.1 * inv255
+            out[plane * 2 + idx] = rgb.2 * inv255
+        }
+    }
+    LetterboxTensor { data: move out, scale, dx, dy, size }
+}
+
+/// Anti-aliased resize to [0, 1] NCHW f32 tensor for RT-DETR bubble detector (`ogkalu`).
+pub fn prep_resize_01(img: image.Image, size: u32) -> Vec<f32> {
+    let w = img.w
+    let h = img.h
+    let step_x = w.to_f32() / size.to_f32()
+    let step_y = h.to_f32() / size.to_f32()
+    let plane = size.to_u64() * size.to_u64()
+    let out: Vec<f32> = Vec.filled(plane * 3, 0.0f32)
+    let inv255: f32 = 1.0 / 255.0
+    let pixels = img.pixels.view_of()
+
+    for y in 0..size {
+        let sy0 = y.to_f32() * step_y
+        let sy1 = (y + 1).to_f32() * step_y
+        let row_off = y.to_u64() * size.to_u64()
+        for x in 0..size {
+            let sx0 = x.to_f32() * step_x
+            let sx1 = (x + 1).to_f32() * step_x
+            let rgb = sample_rgb_area(pixels, w, h, sx0, sy0, sx1, sy1)
+            let idx = row_off + x.to_u64()
+            out[idx] = rgb.0 * inv255
+            out[plane + idx] = rgb.1 * inv255
+            out[plane * 2 + idx] = rgb.2 * inv255
+        }
+    }
+    out
+}
+
+/// Crop a rectangular sub-image (e.g. a manga panel) into an owned RGBA8 `image.Image`.
+pub fn crop_rgba(img: image.Image, r: Rect) -> image.Image {
+    let x0 = std.f32.clamp(std.f32.floor(r.x1), 0.0, img.w.to_f32()).to_u32()
+    let y0 = std.f32.clamp(std.f32.floor(r.y1), 0.0, img.h.to_f32()).to_u32()
+    let x1 = std.f32.clamp(std.f32.ceil(r.x2), 0.0, img.w.to_f32()).to_u32()
+    let y1 = std.f32.clamp(std.f32.ceil(r.y2), 0.0, img.h.to_f32()).to_u32()
+    let cw = if x1 > x0 { x1 - x0 } else { 1 }
+    let ch = if y1 > y0 { y1 - y0 } else { 1 }
+    let out: Vec<u8> = Vec.filled(cw.to_u64() * ch.to_u64() * 4, 255u8)
+    let src = img.pixels.view_of()
+    let sw = img.w.to_u64()
+
+    for ry in 0..ch {
+        let sy = (y0 + ry).to_u64()
+        let src_row = (sy * sw + x0.to_u64()) * 4
+        let dst_row = ry.to_u64() * cw.to_u64() * 4
+        for rx in 0..cw {
+            let s = src_row + rx.to_u64() * 4
+            let d = dst_row + rx.to_u64() * 4
+            out[d] = src[s]
+            out[d + 1] = src[s + 1]
+            out[d + 2] = src[s + 2]
+            out[d + 3] = src[s + 3]
+        }
+    }
+    image.Image { w: cw, h: ch, pixels: move out }
+}

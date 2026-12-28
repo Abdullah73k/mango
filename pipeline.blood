@@ -1,0 +1,174 @@
+namespace noramlmanga
+
+pub struct ProcessResult {
+    pub report: PageReport
+    pub output_image: Option<image.Image>
+    pub explicit_boxes: Vec<DetBox>
+}
+
+/// Full 3-stage local cascade on a decoded manga page:
+///   Stage 0: `anime_dbrating` (~13 ms) skips ~90% of SFW pages immediately.
+///   Stage 1: `booru_s_aa11` locates bare breasts, side-boob, buttocks, and bare crotch
+///            (plus panel-level refinement when nudity is found so small background panels are caught too).
+///   Stage 2: `ogkalu` speech bubbles + `manga109_yolo` text/faces protect dialogue & faces,
+///            followed by pure-Blood superellipse feathered blur.
+pub fn process_page_image(
+    models: OrtModels,
+    img: image.Image,
+    cfg: BlurConfig,
+    decode_ms: u64
+) -> ProcessResult needs { OrtSys } fails { PipelineError } {
+    let t_gate0 = std.perf.now_ns()
+    let gate = infer_gatekeeper(models.dbrating, img)?
+    let gate_ms = (std.perf.now_ns() - t_gate0) / 1_000_000
+
+    let gate_passed = cfg.force_detect || gate.risk >= cfg.gate_thresh
+    if !gate_passed {
+        return ProcessResult {
+            report: PageReport {
+                width: img.w,
+                height: img.h,
+                gate_risk: gate.risk,
+                gate_passed: false,
+                explicit_count: 0,
+                bubble_shields: 0,
+                text_shields: 0,
+                face_shields: 0,
+                decode_ms,
+                gate_ms,
+                detect_ms: 0,
+                shield_ms: 0,
+                blur_ms: 0,
+                blurred: false
+            },
+            output_image: .None,
+            explicit_boxes: []
+        }
+    }
+
+    let t_det0 = std.perf.now_ns()
+    let explicit_all = infer_booru(models.booru, img, cfg.det_thresh)?
+    let detect_ms = (std.perf.now_ns() - t_det0) / 1_000_000
+
+    if explicit_all.len() == 0 {
+        return ProcessResult {
+            report: PageReport {
+                width: img.w,
+                height: img.h,
+                gate_risk: gate.risk,
+                gate_passed: true,
+                explicit_count: 0,
+                bubble_shields: 0,
+                text_shields: 0,
+                face_shields: 0,
+                decode_ms,
+                gate_ms,
+                detect_ms,
+                shield_ms: 0,
+                blur_ms: 0,
+                blurred: false
+            },
+            output_image: .None,
+            explicit_boxes: []
+        }
+    }
+
+    // Stage 2: Only runs on the ~4% pages with confirmed explicit anatomy!
+    let t_sh0 = std.perf.now_ns()
+    let m109 = infer_manga109(models.manga109, img, 0.30)?
+    let og_shields = infer_ogkalu_bubbles(models.ogkalu, img, cfg.bubble_thresh)?
+
+    let shields: Vec<DetBox> = []
+    let frames: Vec<Rect> = []
+    let bubble_count: u64 = 0
+    let text_count: u64 = 0
+    let face_count: u64 = 0
+    let page_area = img.w.to_f32() * img.h.to_f32()
+
+    for i in 0..og_shields.len() {
+        let d = og_shields[i]
+        if d.kind == .Bubble { bubble_count += 1 } else { text_count += 1 }
+        shields.push(d)
+    }
+    for i in 0..m109.len() {
+        let d = m109[i]
+        match d.kind {
+            .Frame => {
+                if d.rect.area() >= page_area * 0.03 {
+                    frames.push(d.rect)
+                }
+            }
+            .Text => {
+                text_count += 1
+                shields.push(d)
+            }
+            .Face => {
+                face_count += 1
+                shields.push(d)
+            }
+            _ => ()
+        }
+    }
+
+    // Panel-level pass catches smaller background/bottom-panel explicit regions cleanly.
+    for i in 0..frames.len() {
+        let fr = frames[i]
+        let crop = crop_rgba(img, fr)
+        let sub = infer_booru(models.booru, crop, cfg.panel_det_thresh)?
+        for j in 0..sub.len() {
+            let sd = sub[j]
+            explicit_all.push(DetBox {
+                kind: sd.kind,
+                conf: sd.conf,
+                rect: Rect {
+                    x1: sd.rect.x1 + fr.x1,
+                    y1: sd.rect.y1 + fr.y1,
+                    x2: sd.rect.x2 + fr.x1,
+                    y2: sd.rect.y2 + fr.y1
+                }
+            })
+        }
+    }
+    let explicit_final = nms_boxes(move explicit_all, 0.45, false)
+    let shield_ms = (std.perf.now_ns() - t_sh0) / 1_000_000
+
+    let t_bl0 = std.perf.now_ns()
+    let blurred_img = apply_selective_blur(img, explicit_final.view_of(), shields.view_of(), cfg.blur_radius)
+    let blur_ms = (std.perf.now_ns() - t_bl0) / 1_000_000
+
+    let explicit_count = explicit_final.len()
+    ProcessResult {
+        report: PageReport {
+            width: img.w,
+            height: img.h,
+            gate_risk: gate.risk,
+            gate_passed: true,
+            explicit_count,
+            bubble_shields: bubble_count,
+            text_shields: text_count,
+            face_shields: face_count,
+            decode_ms,
+            gate_ms,
+            detect_ms,
+            shield_ms,
+            blur_ms,
+            blurred: explicit_count > 0
+        },
+        output_image: .Some(move blurred_img),
+        explicit_boxes: move explicit_final
+    }
+}
+
+/// Decode raw WebP/PNG/JPEG bytes via Blood's pure `image` package and run the full cascade.
+pub fn process_page_bytes(
+    models: OrtModels,
+    raw_bytes: [u8],
+    cfg: BlurConfig
+) -> ProcessResult needs { OrtSys } fails { PipelineError } {
+    let t_dec0 = std.perf.now_ns()
+    let img = image.decode(raw_bytes, image.Caps.default()) catch {
+        e => fail PipelineError.ImageDecode { detail: "$e" }
+    }
+    let decode_ms = (std.perf.now_ns() - t_dec0) / 1_000_000
+    process_page_image(models, img, cfg, decode_ms)?
+}

@@ -1,0 +1,107 @@
+namespace noramlmanga
+
+@derive(Copy, Eq, Show)
+pub enum RegionKind {
+    Breasts
+    SideBoob
+    Buttocks
+    Crotch
+    Bubble
+    Text
+    Face
+    Frame
+}
+
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x1: f32
+    pub y1: f32
+    pub x2: f32
+    pub y2: f32
+}
+
+pub fn Rect.width(r: Rect) -> f32 {
+    std.f32.max(0.0, r.x2 - r.x1)
+}
+
+pub fn Rect.height(r: Rect) -> f32 {
+    std.f32.max(0.0, r.y2 - r.y1)
+}
+
+pub fn Rect.area(r: Rect) -> f32 {
+    r.width() * r.height()
+}
+
+pub fn rect_iou(a: Rect, b: Rect) -> f32 {
+    let ix1 = std.f32.max(a.x1, b.x1)
+    let iy1 = std.f32.max(a.y1, b.y1)
+    let ix2 = std.f32.min(a.x2, b.x2)
+    let iy2 = std.f32.min(a.y2, b.y2)
+    let iw = std.f32.max(0.0, ix2 - ix1)
+    let ih = std.f32.max(0.0, iy2 - iy1)
+    let inter = iw * ih
+    let denom = a.area() + b.area() - inter
+    if denom <= 0.000001 { 0.0 } else { inter / denom }
+}
+
+@derive(Copy, Eq, Show)
+pub struct DetBox {
+    pub kind: RegionKind
+    pub conf: f32
+    pub rect: Rect
+}
+
+@derive(Copy, Show)
+pub struct GateScore {
+    pub general: f32
+    pub sensitive: f32
+    pub questionable: f32
+    pub explicit: f32
+    pub risk: f32
+}
+
+@derive(Copy, Show)
+pub struct BlurConfig {
+    pub gate_thresh: f32 = 0.45
+    pub det_thresh: f32 = 0.50
+    pub panel_det_thresh: f32 = 0.46
+    pub bubble_thresh: f32 = 0.40
+    pub force_detect: bool = false
+    pub blur_radius: u32 = 22
+    pub jpeg_quality: u32 = 90
+}
+
+pub struct ModelPaths {
+    pub dbrating: str
+    pub booru: str
+    pub manga109: str
+    pub ogkalu: str
+}
+
+@derive(Show)
+pub struct PageReport {
+    pub width: u32
+    pub height: u32
+    pub gate_risk: f32
+    pub gate_passed: bool
+    pub explicit_count: u64
+    pub bubble_shields: u64
+    pub text_shields: u64
+    pub face_shields: u64
+    pub decode_ms: u64
+    pub gate_ms: u64
+    pub detect_ms: u64
+    pub shield_ms: u64
+    pub blur_ms: u64
+    pub blurred: bool
+}
+
+@derive(Show)
+pub enum PipelineError {
+    ModelLoad { path: str }
+    Inference { stage: str, code: i32 }
+    ImageDecode { detail: str }
+    ImageEncode { detail: str }
+    BadPath { detail: str }
+    Usage { detail: str }
+}
