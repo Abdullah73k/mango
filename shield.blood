@@ -14,6 +14,7 @@ pub extern service ShieldSys {
     fn tray_shutdown() -> () = "shield_tray_shutdown";
     fn set_dock_visible(visible: i32) -> i32 = "shield_set_dock_visible";
     fn activate_app() -> () = "shield_activate_app";
+    fn install_app_hooks() -> i32 = "shield_install_app_hooks";
     fn overlay_shutdown() -> () = "shield_overlay_shutdown";
 }
 

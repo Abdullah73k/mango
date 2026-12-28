@@ -163,6 +163,10 @@ int32_t shield_set_dock_visible(int32_t visible) {
 void shield_activate_app(void) {
 }
 
+int32_t shield_install_app_hooks(void) {
+    return 0;
+}
+
 /* ---- 3. Live Screen Capture (PipeWire / XShm Hook) ---- */
 
 int32_t shield_capture_display(

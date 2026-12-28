@@ -399,6 +399,7 @@ pub fn run_desktop_app() -> u8 needs { OrtSys, ShieldSys, MangoEngineSys, ui.Win
     r.set_idle_wait_ms(60_000u64)
 
     let dock_synced_once = false
+    let app_hooks_installed = false
     let logo_uploaded = false
     let last_tray_active: i32 = -1i32
     let last_tray_paused: i32 = -1i32
@@ -406,6 +407,11 @@ pub fn run_desktop_app() -> u8 needs { OrtSys, ShieldSys, MangoEngineSys, ui.Win
     refresh_telemetry_and_tray(mut s, mut last_tray_active, mut last_tray_paused, mut last_tray_regs)
 
     while r.next(mut s, build_app_shell, draw_app_main, update_app_state) {
+        if !app_hooks_installed {
+            if ShieldSys.install_app_hooks() == 0i32 {
+                app_hooks_installed = true
+            }
+        }
         if !logo_uploaded {
             logo_uploaded = true
             if load_brand_logo_image() is .Some(logo_img) {

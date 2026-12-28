@@ -85,6 +85,10 @@ int32_t shield_set_dock_visible(int32_t visible);
 /* Brings the app / dashboard window to the foreground cleanly (macOS 14+ safe). */
 void shield_activate_app(void);
 
+/* Installs native macOS Dock reopen & Quit hooks (Cmd+Q / Dock Quit / kAEQuitApplication)
+ * onto the UI host's app delegate without replacing it. Idempotent. Returns 0 on success. */
+int32_t shield_install_app_hooks(void);
+
 /* ---- 3. Live Screen Capture (ScreenCaptureKit on macOS 14/15/26/27+) ---- */
 
 /* Captures the target display into caller-provided RGBA8 buffer (row-major, top-left origin).

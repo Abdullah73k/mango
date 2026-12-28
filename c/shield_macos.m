@@ -24,6 +24,7 @@
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <objc/runtime.h>
 
 #include <mach-o/dyld.h>
 #include <math.h>
@@ -275,6 +276,8 @@ int32_t shield_get_launch_at_login(void) {
 static _Atomic uint32_t g_action_q[SHIELD_ACTION_Q_CAP];
 static _Atomic uint32_t g_action_head = 0u;
 static _Atomic uint32_t g_action_tail = 0u;
+static _Atomic int32_t  g_app_shutting_down = 0;
+static BOOL             g_app_hooks_installed = NO;
 
 static void shield_action_push(int32_t action) {
     if (action <= SHIELD_ACTION_NONE) return;
@@ -480,6 +483,7 @@ int32_t shield_tray_init(void) {
             [menu addItem:quitItem];
 
             item.menu = menu;
+            item.visible = YES;
             ctrl.statusItem = item;
             ctrl.menu = menu;
             ctrl.statusSummaryItem = summary;
@@ -508,6 +512,7 @@ void shield_tray_set_state(int32_t active, int32_t paused, uint64_t regions_coun
 }
 
 void shield_tray_shutdown(void) {
+    atomic_store_explicit(&g_app_shutting_down, 1, memory_order_release);
     shield_run_main_sync(^{
         @autoreleasepool {
             if (g_tray) {
@@ -542,13 +547,115 @@ void shield_activate_app(void) {
     shield_run_main_async(^{
         @autoreleasepool {
             if (!NSApp) return;
+            [NSApp unhide:nil];
             if (@available(macOS 14.0, *)) {
                 [NSApp activate];
             } else {
                 [NSApp unhide:nil];
             }
+            for (NSWindow *win in [NSApp windows]) {
+                if (!win) continue;
+                if (win.level != NSNormalWindowLevel) continue;
+                if (win.ignoresMouseEvents) continue;
+                if (!win.canBecomeMainWindow) continue;
+                if (win.title.length == 0) continue;
+                if (win.isMiniaturized) {
+                    [win deminiaturize:nil];
+                }
+                [win makeKeyAndOrderFront:nil];
+            }
         }
     });
+}
+
+/* Blood pkg/ui/app/runner.blood routes EV_QUIT(UI_QUIT_APP) to sh.on_close (hiding instead
+ * of quitting in menu-bar background mode) and drops UI_EV_REOPEN (Dock/Spotlight click does
+ * nothing when hidden). Hook the host's UiAppDelegate methods after Runner initializes NSApp
+ * so Cmd+Q, Dock Quit, and kAEQuitApplication always quit cleanly, while Dock/Spotlight reopen
+ * always brings the Mango window back immediately. Red X / Cmd+W remain on the window delegate. */
+static BOOL mango_hook_should_handle_reopen(id self, SEL _cmd, NSApplication *sender, BOOL flag) {
+    (void)self;
+    (void)_cmd;
+    (void)sender;
+    (void)flag;
+    shield_action_push(SHIELD_ACTION_OPEN_WINDOW);
+    return YES;
+}
+
+static void mango_hook_cmd_quit(id self, SEL _cmd, id sender) {
+    (void)self;
+    (void)_cmd;
+    (void)sender;
+    shield_action_push(SHIELD_ACTION_QUIT);
+}
+
+static NSApplicationTerminateReply mango_hook_should_terminate(id self, SEL _cmd, NSApplication *sender) {
+    (void)self;
+    (void)_cmd;
+    (void)sender;
+    if (atomic_load_explicit(&g_app_shutting_down, memory_order_acquire)) {
+        return NSTerminateNow;
+    }
+    shield_action_push(SHIELD_ACTION_QUIT);
+    return NSTerminateCancel;
+}
+
+static void mango_hook_handle_quit_ae(
+    id self,
+    SEL _cmd,
+    NSAppleEventDescriptor *event,
+    NSAppleEventDescriptor *replyEvent
+) {
+    (void)self;
+    (void)_cmd;
+    (void)event;
+    (void)replyEvent;
+    shield_action_push(SHIELD_ACTION_QUIT);
+}
+
+int32_t shield_install_app_hooks(void) {
+    __block int32_t rc = 0;
+    shield_run_main_sync(^{
+        @autoreleasepool {
+            atomic_store_explicit(&g_app_shutting_down, 0, memory_order_release);
+            if (g_app_hooks_installed) {
+                rc = 0;
+                return;
+            }
+            if (!NSApp || !NSApp.delegate) {
+                rc = -1;
+                return;
+            }
+            Class cls = [NSApp.delegate class];
+            if (!cls) {
+                rc = -1;
+                return;
+            }
+
+            Method m_reopen = class_getInstanceMethod(
+                cls, @selector(applicationShouldHandleReopen:hasVisibleWindows:));
+            if (m_reopen) {
+                method_setImplementation(m_reopen, (IMP)mango_hook_should_handle_reopen);
+            }
+            Method m_cmd_quit = class_getInstanceMethod(cls, @selector(cmdQuit:));
+            if (m_cmd_quit) {
+                method_setImplementation(m_cmd_quit, (IMP)mango_hook_cmd_quit);
+            }
+            Method m_term = class_getInstanceMethod(cls, @selector(applicationShouldTerminate:));
+            if (m_term) {
+                method_setImplementation(m_term, (IMP)mango_hook_should_terminate);
+            }
+            Method m_quit_ae = class_getInstanceMethod(
+                cls, @selector(handleQuitAppleEvent:withReplyEvent:));
+            if (m_quit_ae) {
+                method_setImplementation(m_quit_ae, (IMP)mango_hook_handle_quit_ae);
+            }
+
+            g_app_hooks_installed = YES;
+            rc = 0;
+        }
+    });
+    return rc;
 }
 
 /* ============================================================================
