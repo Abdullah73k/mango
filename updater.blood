@@ -1,0 +1,106 @@
+namespace noramlmanga
+
+/// Native async auto-updater bridge (`c/updater_macos.m` / `c/updater_linux.c`).
+/// Checks GitHub Releases asynchronously, downloads with byte-level progress,
+/// verifies SHA-256 + code signature, swaps Mango.app atomically, and wakes
+/// the Blood UI via `mango_engine_notify_wake()`.
+pub extern service UpdaterSys {
+    fn check(current_version: std.ffi.CStr, repo_slug: Option<std.ffi.CStr>) -> () = "mango_updater_check";
+    fn download_and_install() -> () = "mango_updater_download_and_install";
+    fn cleanup_previous() -> () = "mango_updater_cleanup_previous";
+    fn poll(
+        mut out_state: i32,
+        mut out_progress: i32,
+        @ptr mut out_ver: [u8],
+        ver_cap: u64,
+        @ptr mut out_msg: [u8],
+        msg_cap: u64
+    ) -> i32 = "mango_updater_poll";
+}
+
+pub const UPD_IDLE: i32 = 0i32
+pub const UPD_CHECKING: i32 = 1i32
+pub const UPD_UP_TO_DATE: i32 = 2i32
+pub const UPD_AVAILABLE: i32 = 3i32
+pub const UPD_DOWNLOADING: i32 = 4i32
+pub const UPD_VERIFYING: i32 = 5i32
+pub const UPD_READY_TO_RESTART: i32 = 6i32
+pub const UPD_ERROR: i32 = 7i32
+
+@derive(Show)
+pub struct UpdaterSnapshot {
+    pub state: i32 = 0i32
+    pub progress: i32 = 0i32
+    pub version: str = ""
+    pub message: str = ""
+}
+
+priv fn cbuf_to_str(buf: Vec<u8>) -> str {
+    let cap = buf.len()
+    let len = for i in 0..cap {
+        if buf[i] == 0u8 { break i }
+    } else {
+        cap
+    }
+    if len == 0u64 {
+        ""
+    } else {
+        std.text.from_utf8_slice(buf.view_of()[0..len]) ?? ""
+    }
+}
+
+/// Polls a thread-safe snapshot of the native auto-updater.
+pub fn mango_poll_updater() -> UpdaterSnapshot needs { UpdaterSys } {
+    let state: i32 = 0i32
+    let progress: i32 = 0i32
+    let ver_buf: Vec<u8> = Vec.filled(128u64, 0u8)
+    let msg_buf: Vec<u8> = Vec.filled(512u64, 0u8)
+    let vcap = ver_buf.len()
+    let mcap = msg_buf.len()
+    let _ = UpdaterSys.poll(
+        mut state,
+        mut progress,
+        mut ver_buf.view_of_mut(),
+        vcap,
+        mut msg_buf.view_of_mut(),
+        mcap
+    )
+    UpdaterSnapshot {
+        state: state,
+        progress: progress,
+        version: cbuf_to_str(ver_buf),
+        message: cbuf_to_str(msg_buf)
+    }
+}
+
+/// Starts an async GitHub Releases update check. Pass `""` for `repo_slug` to
+/// use `$MANGO_UPDATE_REPO` or the default `Abdullah73k/noramlmanga`.
+pub fn mango_updater_start_check(current_version: str, repo_slug: str) needs { UpdaterSys } {
+    provide { std.mem.Arena } {
+        let cver = std.ffi.CStr.from_str(current_version) catch {
+            std.Malformed { .. } => return
+        }
+        if repo_slug.is_empty() {
+            UpdaterSys.check(cver, .None)
+        } else {
+            let crepo = std.ffi.CStr.from_str(repo_slug) catch {
+                std.Malformed { .. } => return
+            }
+            UpdaterSys.check(cver, .Some(crepo))
+        }
+    }
+}
+
+pub fn mango_updater_state_label(state: i32) -> str {
+    match state {
+        UPD_IDLE => "Idle"
+        UPD_CHECKING => "Checking"
+        UPD_UP_TO_DATE => "Up to date"
+        UPD_AVAILABLE => "Update available"
+        UPD_DOWNLOADING => "Downloading"
+        UPD_VERIFYING => "Verifying"
+        UPD_READY_TO_RESTART => "Ready to restart"
+        UPD_ERROR => "Error"
+        _ => "Unknown"
+    }
+}

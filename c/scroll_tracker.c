@@ -18,7 +18,7 @@
 #define MANGO_ST_USE_NEON 0
 #endif
 
-#define ST_NUM_VSTRIPS  5u
+#define ST_NUM_VSTRIPS  7u
 #define ST_NUM_HBANDS   3u
 #define ST_MAX_DIM      2048u
 #define ST_MAX_FFT_N    4096u
@@ -49,9 +49,11 @@ struct ScrollTracker {
     float anchor_v_fft_im[ST_NUM_VSTRIPS][ST_MAX_FFT_HALF];
     float anchor_v_var[ST_NUM_VSTRIPS];
 
-    /* Full-res 8-bit anchor luma map for exact <0.005ms 256-pt shifted-SAD verification */
+    /* Half-res 8-bit anchor luma map (w/2 x h/2) -> 4x faster set_anchor, 150 KB fits in L2! */
     uint8_t *anchor_luma;
     size_t   anchor_luma_cap;
+    uint32_t anchor_lw;
+    uint32_t anchor_lh;
 
     /* Scratch buffers for current frame (reused every call) */
     float curr_v_luma[ST_NUM_VSTRIPS][ST_MAX_DIM];
@@ -115,12 +117,12 @@ int32_t scroll_tracker_has_vdsp(void) {
 
 ScrollTrackerConfig scroll_tracker_default_config(void) {
     ScrollTrackerConfig c;
-    c.trigger_dy_px    = 140.0f;
-    c.trigger_dx_px    = 140.0f;
-    c.settle_ms        = 70.0;
+    c.trigger_dy_px    = 36.0f;
+    c.trigger_dx_px    = 48.0f;
+    c.settle_ms        = 65.0;
     c.offscreen_margin = 32.0f;
-    c.lead_pad_gain_s  = 0.0035f;
-    c.lead_pad_max_px  = 8.0f;
+    c.lead_pad_gain_s  = 0.016f;
+    c.lead_pad_max_px  = 14.0f;
     c.grace_frames     = 3;
     c.iou_merge_thresh = 0.30f;
     c.ema_new_weight   = 0.75f;
@@ -409,7 +411,7 @@ static void compute_vertical_strip_luma(
     uint32_t x0[ST_NUM_VSTRIPS];
     uint32_t x1[ST_NUM_VSTRIPS];
     float    inv_cnt[ST_NUM_VSTRIPS];
-    const uint32_t step_x = 4u;
+    const uint32_t step_x = 8u;
 
     for (uint32_t s = 0u; s < ST_NUM_VSTRIPS; s++) {
         x0[s] = x_margin + (active_w * s) / ST_NUM_VSTRIPS;
@@ -493,7 +495,7 @@ int32_t scroll_tracker_set_anchor(
     t->prev_anchor_dx = 0.0f;
     t->prev_anchor_dy = 0.0f;
 
-    /* 1. Extract 5 vertical strip luma profiles & cache their forward FFTs */
+    /* 1. Extract 7 vertical strip luma profiles & cache their forward FFTs */
     compute_vertical_strip_luma(pixels, w, h, stride, is_bgra, t->anchor_v_luma);
     for (uint32_t s = 0u; s < ST_NUM_VSTRIPS; s++) {
         t->anchor_v_var[s] = build_windowed_grad(
@@ -506,8 +508,12 @@ int32_t scroll_tracker_set_anchor(
         );
     }
 
-    /* 2. Build full-res 8-bit anchor luma map for exact 256-pt verification & dx pass */
-    size_t needed = (size_t)w * (size_t)h;
+    /* 2. Build half-res 8-bit anchor luma map (w/2 x h/2) -> 4x faster re-anchor, 4x less RAM! */
+    uint32_t lw = (w + 1u) >> 1u;
+    uint32_t lh = (h + 1u) >> 1u;
+    t->anchor_lw = lw;
+    t->anchor_lh = lh;
+    size_t needed = (size_t)lw * (size_t)lh;
     if (!t->anchor_luma || t->anchor_luma_cap < needed) {
         uint8_t *nb = (uint8_t *)malloc(needed);
         if (!nb) return -2;
@@ -516,23 +522,13 @@ int32_t scroll_tracker_set_anchor(
         t->anchor_luma_cap = needed;
     }
 
-    for (uint32_t y = 0u; y < h; y++) {
-        const uint8_t *srow = pixels + (size_t)y * (size_t)stride;
-        uint8_t *drow = t->anchor_luma + (size_t)y * (size_t)w;
-        uint32_t x = 0u;
-#if MANGO_ST_USE_NEON
-        for (; x + 16u <= w; x += 16u) {
-            uint8x16x4_t px = vld4q_u8(srow + (size_t)x * 4u);
-            /* (ch0 + 2*ch1 + ch2 + 2) >> 2 via rounding halving adds: rhadd(rhadd(ch0, ch2), ch1) */
-            uint8x16_t rb  = vrhaddq_u8(px.val[0], px.val[2]);
-            uint8x16_t lum = vrhaddq_u8(rb, px.val[1]);
-            vst1q_u8(drow + x, lum);
-        }
-#endif
-        for (; x < w; x++) {
-            const uint8_t *p = srow + (size_t)x * 4u;
-            uint32_t lum = ((uint32_t)p[0] + ((uint32_t)p[1] << 1u) + (uint32_t)p[2] + 2u) >> 2u;
-            drow[x] = (uint8_t)lum;
+    for (uint32_t hy = 0u; hy < lh; hy++) {
+        uint32_t sy = hy << 1u;
+        const uint8_t *srow = pixels + (size_t)sy * (size_t)stride;
+        uint8_t *drow = t->anchor_luma + (size_t)hy * (size_t)lw;
+        for (uint32_t hx = 0u; hx < lw; hx++) {
+            const uint8_t *p = srow + (size_t)(hx << 1u) * 4u;
+            drow[hx] = (uint8_t)(((uint32_t)p[0] + ((uint32_t)p[1] << 1u) + (uint32_t)p[2] + 2u) >> 2u);
         }
     }
 
@@ -577,22 +573,24 @@ static float psr_weighted_median(const float *vals, const float *weights, uint32
     return sv[count - 1u];
 }
 
-/* Bilinear sample from full-res anchor luma map at float coordinates (fx, fy). */
+/* Bilinear sample from half-res anchor luma map at full-res float coordinates (fx, fy). */
 static inline float sample_anchor_luma_bilinear(const ScrollTracker *t, float fx, float fy) {
-    float max_x = (float)(t->anchor_w - 1u);
-    float max_y = (float)(t->anchor_h - 1u);
-    if (fx < 0.0f) fx = 0.0f; else if (fx > max_x) fx = max_x;
-    if (fy < 0.0f) fy = 0.0f; else if (fy > max_y) fy = max_y;
+    float hx = fx * 0.5f;
+    float hy = fy * 0.5f;
+    float max_x = (float)(t->anchor_lw - 1u);
+    float max_y = (float)(t->anchor_lh - 1u);
+    if (hx < 0.0f) hx = 0.0f; else if (hx > max_x) hx = max_x;
+    if (hy < 0.0f) hy = 0.0f; else if (hy > max_y) hy = max_y;
 
-    uint32_t x0 = (uint32_t)fx;
-    uint32_t y0 = (uint32_t)fy;
-    uint32_t x1 = (x0 + 1u < t->anchor_w) ? (x0 + 1u) : x0;
-    uint32_t y1 = (y0 + 1u < t->anchor_h) ? (y0 + 1u) : y0;
-    float tx = fx - (float)x0;
-    float ty = fy - (float)y0;
+    uint32_t x0 = (uint32_t)hx;
+    uint32_t y0 = (uint32_t)hy;
+    uint32_t x1 = (x0 + 1u < t->anchor_lw) ? (x0 + 1u) : x0;
+    uint32_t y1 = (y0 + 1u < t->anchor_lh) ? (y0 + 1u) : y0;
+    float tx = hx - (float)x0;
+    float ty = hy - (float)y0;
 
-    const uint8_t *r0 = t->anchor_luma + (size_t)y0 * (size_t)t->anchor_w;
-    const uint8_t *r1 = t->anchor_luma + (size_t)y1 * (size_t)t->anchor_w;
+    const uint8_t *r0 = t->anchor_luma + (size_t)y0 * (size_t)t->anchor_lw;
+    const uint8_t *r1 = t->anchor_luma + (size_t)y1 * (size_t)t->anchor_lw;
     float top = (float)r0[x0] * (1.0f - tx) + (float)r0[x1] * tx;
     float bot = (float)r1[x0] * (1.0f - tx) + (float)r1[x1] * tx;
     return top * (1.0f - ty) + bot * ty;
@@ -652,7 +650,7 @@ static void verify_shift_256(
 
                 float lc = pixel_luma_approx(crow + (size_t)ix * 4u, is_bgra);
                 float la_shift = sample_anchor_luma_bilinear(t, ax, ay_exact);
-                float la_zero  = (float)t->anchor_luma[(size_t)iy * (size_t)w + (size_t)ix];
+                float la_zero  = sample_anchor_luma_bilinear(t, (float)ix, (float)iy);
                 sad_shifted += (double)fabsf(lc - la_shift);
                 sad_zero    += (double)fabsf(lc - la_zero);
                 vpts++;
@@ -708,11 +706,15 @@ static float estimate_horizontal_dx(
         for (int32_t cy = by0; cy < by1; cy += 4) {
             int32_t ay = cy - dy_int;
             if (ay < 0 || ay >= (int32_t)h) continue;
+            uint32_t hay = (uint32_t)ay >> 1u;
+            if (hay >= t->anchor_lh) hay = t->anchor_lh - 1u;
             const uint8_t *crow = pixels + (size_t)cy * (size_t)stride;
-            const uint8_t *arow = t->anchor_luma + (size_t)ay * (size_t)w;
+            const uint8_t *arow = t->anchor_luma + (size_t)hay * (size_t)t->anchor_lw;
             for (uint32_t x = x_lo; x < x_hi; x++) {
+                uint32_t hax = x >> 1u;
+                if (hax >= t->anchor_lw) hax = t->anchor_lw - 1u;
                 t->curr_h_luma[b][x] += pixel_luma_approx(crow + (size_t)x * 4u, is_bgra);
-                t->anchor_h_luma[b][x] += (float)arow[x];
+                t->anchor_h_luma[b][x] += (float)arow[hax];
             }
             rcnt++;
         }
@@ -776,10 +778,14 @@ int32_t scroll_tracker_estimate(
         return 0;
     }
 
-    /* 1. Extract 5 vertical strip profiles */
+    /* 1. Extract 7 vertical strip profiles (full-res vertical for 0.40 pt sub-pixel lock!) */
     compute_vertical_strip_luma(pixels, w, h, stride, is_bgra, t->curr_v_luma);
 
-    /* 2. Row temporal difference & dirty ratio (middle 3 strips avoid sidebars) */
+    /* 2. Row temporal difference & dirty ratio (middle strips, ignoring top 10% menu/tab chrome
+     *    and bottom 5% status/scrollbar so clocks/tabs never break 0% static idle short-circuit!) */
+    uint32_t y_chk0 = h / 10u;
+    uint32_t y_chk1 = h - (h / 20u);
+    if (y_chk1 <= y_chk0 + 16u) { y_chk0 = 0u; y_chk1 = h; }
     uint32_t dirty_rows = 0u;
     for (uint32_t y = 0u; y < h; y++) {
         float dsum = 0.0f;
@@ -788,9 +794,9 @@ int32_t scroll_tracker_estimate(
         }
         float dmean = dsum / (float)(ST_NUM_VSTRIPS - 2u);
         t->row_diff_mean[y] = dmean;
-        if (dmean > 2.2f) dirty_rows++;
+        if (y >= y_chk0 && y < y_chk1 && dmean > 2.2f) dirty_rows++;
     }
-    float dirty_ratio = (float)dirty_rows / (float)h;
+    float dirty_ratio = (float)dirty_rows / (float)(y_chk1 - y_chk0);
     out_est->dirty_ratio = dirty_ratio;
 
     /* Fast short-circuit on static / unchanged frame */
@@ -851,9 +857,9 @@ int32_t scroll_tracker_estimate(
     out_est->chrome_bot_px = h - y_bot;
 
     /* 4. Multi-strip 1D regularized phase correlation for vertical dy */
-    int32_t max_shift_y = (int32_t)((float)(y_bot - y_top) * 0.65f);
-    if (max_shift_y > (int32_t)(t->fft_n_y / 2u) - 8) {
-        max_shift_y = (int32_t)(t->fft_n_y / 2u) - 8;
+    int32_t max_shift_y = (int32_t)((float)(y_bot - y_top) * 0.52f);
+    if (max_shift_y > (int32_t)(t->fft_n_y / 2u) - 4) {
+        max_shift_y = (int32_t)(t->fft_n_y / 2u) - 4;
     }
 
     float cand_dy[ST_NUM_VSTRIPS];
@@ -938,8 +944,8 @@ int32_t scroll_tracker_estimate(
     verify_shift_256(t, pixels, w, h, stride, is_bgra, y_top, y_bot, 0.0f, est_dy,
                      &verify_ratio, &mean_sad_shift, &vpts);
 
-    /* 6. Horizontal dx pass (only when vertical-only lock did not already match pixels) */
-    if (inliers >= 1 && !(vpts >= 32u && verify_ratio < 0.12f && mean_sad_shift < 4.0f)) {
+    /* 6. Horizontal dx pass (only when vertical-only lock did not already match pixels cleanly) */
+    if (inliers >= 1 && !(vpts >= 32u && verify_ratio < 0.22f && mean_sad_shift < 8.5f)) {
         est_dx = estimate_horizontal_dx(t, pixels, w, h, stride, is_bgra, y_top, y_bot, est_dy);
         if (fabsf(est_dx) >= 0.5f) {
             verify_shift_256(t, pixels, w, h, stride, is_bgra, y_top, y_bot, est_dx, est_dy,
@@ -1048,8 +1054,8 @@ int32_t scroll_tracker_estimate(
         t->prev_anchor_dy  = est_dy;
 
         float content_h = (float)(y_bot - y_top);
-        int32_t far_y = (fabsf(est_dy) > 0.30f * content_h) ? 1 : 0;
-        int32_t far_x = (fabsf(est_dx) > 0.30f * (float)w) ? 1 : 0;
+        int32_t far_y = (fabsf(est_dy) > 0.22f * content_h) ? 1 : 0;
+        int32_t far_x = (fabsf(est_dx) > 0.22f * (float)w) ? 1 : 0;
         out_est->need_reanchor = (far_y || far_x) ? 1 : 0;
     }
     return 0;
@@ -1128,8 +1134,10 @@ ScrollTriggerReason scroll_state_on_frame(
         st->shield_count   = 0u;
         st->accum_dx_since_scan = 0.0f;
         st->accum_dy_since_scan = 0.0f;
-        st->vx_px_s = 0.0f;
-        st->vy_px_s = 0.0f;
+        st->vx_px_s  = 0.0f;
+        st->vy_px_s  = 0.0f;
+        st->ax_px_s2 = 0.0f;
+        st->ay_px_s2 = 0.0f;
         st->dirty_since_settle = 0;
         st->last_motion_ms = now_ms;
         reason = SCROLL_TRIGGER_SCENE_CUT;
@@ -1142,12 +1150,30 @@ ScrollTriggerReason scroll_state_on_frame(
         st->accum_dx_since_scan += fdx;
         st->accum_dy_since_scan += fdy;
 
-        /* Instantaneous velocity smoothed with light EMA */
+        /* Instantaneous velocity & acceleration smoothed with EMA; clean decay at rest */
         float dt_s = (float)(dt_ms * 0.001);
-        float inst_vx = fdx / dt_s;
-        float inst_vy = fdy / dt_s;
-        st->vx_px_s = 0.45f * st->vx_px_s + 0.55f * inst_vx;
-        st->vy_px_s = 0.45f * st->vy_px_s + 0.55f * inst_vy;
+        float prev_vx = st->vx_px_s;
+        float prev_vy = st->vy_px_s;
+        if (fabsf(fdx) < 0.25f && fabsf(fdy) < 0.25f) {
+            float decay = expf(-dt_s / 0.018f);
+            st->vx_px_s *= decay;
+            st->vy_px_s *= decay;
+            if (fabsf(st->vx_px_s) < 1.0f) st->vx_px_s = 0.0f;
+            if (fabsf(st->vy_px_s) < 1.0f) st->vy_px_s = 0.0f;
+            st->ax_px_s2 *= decay;
+            st->ay_px_s2 *= decay;
+            if (fabsf(st->ax_px_s2) < 10.0f) st->ax_px_s2 = 0.0f;
+            if (fabsf(st->ay_px_s2) < 10.0f) st->ay_px_s2 = 0.0f;
+        } else {
+            float inst_vx = fdx / dt_s;
+            float inst_vy = fdy / dt_s;
+            st->vx_px_s = 0.25f * prev_vx + 0.75f * inst_vx;
+            st->vy_px_s = 0.25f * prev_vy + 0.75f * inst_vy;
+            float inst_ax = st_clampf((inst_vx - prev_vx) / dt_s, -15000.0f, 15000.0f);
+            float inst_ay = st_clampf((inst_vy - prev_vy) / dt_s, -15000.0f, 15000.0f);
+            st->ax_px_s2 = 0.50f * st->ax_px_s2 + 0.50f * inst_ax;
+            st->ay_px_s2 = 0.50f * st->ay_px_s2 + 0.50f * inst_ay;
+        }
 
         if (fabsf(fdx) >= 0.5f || fabsf(fdy) >= 0.5f) {
             st->last_motion_ms = now_ms;
@@ -1306,23 +1332,25 @@ int32_t scroll_state_apply_async_detections(
     memcpy(st->explicit_boxes, merged, (size_t)n_merged * sizeof(ScrollBox));
     st->explicit_count = n_merged;
 
-    /* Replace shields with inflight-compensated fresh shields */
-    uint32_t n_sh = 0u;
-    uint32_t cap_sh = (new_shield_count > SCROLL_MAX_SHIELD_BOXES)
-        ? SCROLL_MAX_SHIELD_BOXES : new_shield_count;
-    for (uint32_t i = 0u; i < cap_sh && new_shields; i++) {
-        ScrollBox b = new_shields[i];
-        b.x1 += inflight_dx;
-        b.x2 += inflight_dx;
-        b.y1 += inflight_dy;
-        b.y2 += inflight_dy;
-        if (b.x2 < -st->cfg.offscreen_margin || b.x1 > img_w + st->cfg.offscreen_margin ||
-            b.y2 < -st->cfg.offscreen_margin || b.y1 > img_h + st->cfg.offscreen_margin) {
-            continue;
+    /* Replace shields only when a shield pass ran (preserve translated shields on fast-scroll skip!) */
+    if (new_shields != NULL || new_shield_count > 0u || is_full_scan == 1) {
+        uint32_t n_sh = 0u;
+        uint32_t cap_sh = (new_shield_count > SCROLL_MAX_SHIELD_BOXES)
+            ? SCROLL_MAX_SHIELD_BOXES : new_shield_count;
+        for (uint32_t i = 0u; i < cap_sh && new_shields; i++) {
+            ScrollBox b = new_shields[i];
+            b.x1 += inflight_dx;
+            b.x2 += inflight_dx;
+            b.y1 += inflight_dy;
+            b.y2 += inflight_dy;
+            if (b.x2 < -st->cfg.offscreen_margin || b.x1 > img_w + st->cfg.offscreen_margin ||
+                b.y2 < -st->cfg.offscreen_margin || b.y1 > img_h + st->cfg.offscreen_margin) {
+                continue;
+            }
+            st->shield_boxes[n_sh++] = b;
         }
-        st->shield_boxes[n_sh++] = b;
+        st->shield_count = n_sh;
     }
-    st->shield_count = n_sh;
     return 1;
 }
 

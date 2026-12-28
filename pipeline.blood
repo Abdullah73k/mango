@@ -25,9 +25,10 @@ priv fn has_chest_hit(dets: [DetBox]) -> bool {
 pub fn process_page_image(
     models: OrtModels,
     img: image.Image,
-    cfg: BlurConfig,
+    config: BlurConfig,
     decode_ms: u64
 ) -> ProcessResult needs { OrtSys } fails { PipelineError } {
+    let cfg = config
     let t_gate0 = std.perf.now_ns()
     let gate = infer_gatekeeper(models.gate, models.gate_is_3class, img)?
     let gate_ms = (std.perf.now_ns() - t_gate0) / 1_000_000
@@ -69,32 +70,33 @@ pub fn process_page_image(
     let booru_out = infer_booru_from_letterbox(models.booru, lb640, wf, hf, cfg.det_thresh, cfg.parts, want_seinen)?
     let explicit_all = booru_out.explicit
     let seinen_fallback = booru_out.fallback
+    let lower_cues = booru_out.aux.lower_cues
+    let hips = booru_out.aux.hips
 
+    // Dual-aspect Stage 1 fallback (`aa24_640 -> aa24_384x640` when primary found 0 and risk >= 0.25):
+    // Catches dark cross-hatched `sprd`/`vsprd >= 0.30` (Berserk 007.jpg) and hip-confirmed full-body
+    // chests >= 0.35 (Berserk 090.jpg) with 0/402 SFW false positives — faster and cleaner than panel crops.
     let m109_cached: Option<Vec<DetBox>> = .None
     let page_area = wf * hf
-    if explicit_all.len() == 0 && cfg.deep_panel_scan && !cfg.fast_live && gate.risk >= 0.55 {
-        let m109 = infer_manga109_from_letterbox(models.manga109, lb640, wf, hf, 0.30)?
-        for i in 0..m109.len() {
-            let d = m109[i]
-            if d.kind == .Frame && d.rect.area() >= page_area * 0.03 {
-                let crop = crop_rgba(img, d.rect)
-                let sub = infer_booru_filtered(models.booru, crop, cfg.panel_det_thresh, cfg.parts, false)?
-                for j in 0..sub.explicit.len() {
-                    let sd = sub.explicit[j]
-                    explicit_all.push(DetBox {
-                        kind: sd.kind,
-                        conf: sd.conf,
-                        rect: Rect {
-                            x1: sd.rect.x1 + d.rect.x1,
-                            y1: sd.rect.y1 + d.rect.y1,
-                            x2: sd.rect.x2 + d.rect.x1,
-                            y2: sd.rect.y2 + d.rect.y1
-                        }
-                    })
+    if explicit_all.len() == 0 && !cfg.fast_live && gate.risk >= 0.25 && models.booru_384 != 0u64 {
+        let fb = infer_booru_384(models.booru_384, img, cfg.det_thresh, cfg.parts)?
+        for i in 0..fb.aux.hips.len() {
+            hips.push(fb.aux.hips[i])
+        }
+        if fb.explicit.len() > 0 {
+            explicit_all = move fb.explicit
+            lower_cues = move fb.aux.lower_cues
+        } else if hips.len() > 0 {
+            for i in 0..fb.aux.soft_chests.len() {
+                let sc = fb.aux.soft_chests[i]
+                if rect_has_below(sc.rect, hips.view_of(), 1.5, 3.0) {
+                    explicit_all.push(sc)
                 }
             }
+            if explicit_all.len() > 0 {
+                lower_cues = move fb.aux.lower_cues
+            }
         }
-        m109_cached = .Some(move m109)
     }
 
     if explicit_all.len() == 0 && want_seinen && seinen_fallback.len() > 0 {
@@ -103,11 +105,11 @@ pub fn process_page_image(
         }
     }
 
-    // Stage 1B: Male-chest veto via `nevermore_v2_big_640` (ONLY runs when a chest box fired -> kills Berserk 029.jpg!)
+    // Stage 1B: Male-chest veto via `nevermore_v2_big_640` (with anatomical lower-body exemption)
     let vetoed_count: u64 = 0u64
     if cfg.male_chest_veto && models.nevermore != 0u64 && has_chest_hit(explicit_all.view_of()) {
         let male_chests = infer_nevermore_male_chests(models.nevermore, lb640, wf, hf, 0.25)?
-        let (filtered, n_veto) = apply_male_chest_veto(move explicit_all, male_chests.view_of(), 0.25)
+        let (filtered, n_veto) = apply_male_chest_veto(move explicit_all, male_chests.view_of(), lower_cues.view_of(), 0.25)
         explicit_all = move filtered
         vetoed_count = n_veto
     }
@@ -197,28 +199,6 @@ pub fn process_page_image(
         }
     }
 
-    // Panel-level refinement catches smaller background/bottom-panel explicit regions cleanly.
-    if cfg.deep_panel_scan && !cfg.fast_live {
-        for i in 0..frames.len() {
-            let fr = frames[i]
-            let crop = crop_rgba(img, fr)
-            let sub = infer_booru_filtered(models.booru, crop, cfg.det_thresh, cfg.parts, false)?
-            for j in 0..sub.explicit.len() {
-                let sd = sub.explicit[j]
-                explicit_all.push(DetBox {
-                    kind: sd.kind,
-                    conf: sd.conf,
-                    rect: Rect {
-                        x1: sd.rect.x1 + fr.x1,
-                        y1: sd.rect.y1 + fr.y1,
-                        x2: sd.rect.x2 + fr.x1,
-                        y2: sd.rect.y2 + fr.y1
-                    }
-                })
-            }
-        }
-    }
-
     let explicit_final = nms_boxes(move explicit_all, 0.45, false)
     let shield_ms = (std.perf.now_ns() - t_sh0) / 1_000_000
 
@@ -256,12 +236,12 @@ pub fn process_page_image(
 pub fn process_page_bytes(
     models: OrtModels,
     raw_bytes: [u8],
-    cfg: BlurConfig
+    config: BlurConfig
 ) -> ProcessResult needs { OrtSys } fails { PipelineError } {
     let t_dec0 = std.perf.now_ns()
     let img = image.decode(raw_bytes, image.Caps.default()) catch {
         e => fail PipelineError.ImageDecode { detail: "$e" }
     }
     let decode_ms = (std.perf.now_ns() - t_dec0) / 1_000_000
-    process_page_image(models, img, cfg, decode_ms)?
+    process_page_image(models, img, config, decode_ms)?
 }

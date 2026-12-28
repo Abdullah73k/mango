@@ -26,12 +26,17 @@ pub enum AppMsg {
     RequestPermission
     OpenPermissionSettings
     RecheckPermission
+    RestartApp
+    ResetPermission
+    ToggleDiagnostics
 
     // Detection
     TogglePartBreasts
     TogglePartSideBoob
     TogglePartButtocks
     TogglePartCrotch
+    SetSensitivityPreset(u64)
+    ToggleAdvancedThresholds
     SetGateThresh(f32)
     SetDetThresh(f32)
     SetPanelThresh(f32)
@@ -59,24 +64,36 @@ pub enum AppMsg {
     SetCadence(u64)
     SetComputeMode(u64)
     ReloadModels
+    CheckForUpdates
+    InstallUpdate
     IgnoreFrontmostApp
+    IgnoreLastExternalApp
     RemoveIgnoredApp(u64)
     ResetIgnoredApps
+    RequestResetIgnored
+    CancelResetIgnored
+    ConfirmResetIgnored
 
     // Appearance
     SetTheme(u64)
     SetAccent(AccentSwatch)
     ToggleReducedMotion
+    RevealConfigInFinder
     ResetAllSettings
+    RequestResetAll
+    CancelResetAll
+    ConfirmResetAll
 
     // Test Lab
     LabOpenFile
-    LabRunSoulEater
-    LabRunBerserk
+    LabPasteClipboard
+    LabCopyResult
     LabRerunCurrent
     LabExportResult
+    RevealExportInFinder
 
     // Lifecycle & background wakeups
+    DismissToast
     TrayWake
     Tick
     HideWindow
@@ -84,25 +101,34 @@ pub enum AppMsg {
 }
 
 pub struct UiAppState {
-    pub cfg: AppConfig
+    pub config: AppConfig
     pub tab: NavTab = .LiveShield
     pub window_visible: bool = true
     pub qa_instant_motion: bool = false
     pub wake_fd: i32 = -1i32
     pub logo_id: ui.ImageId = ui.ImageId.none()
 
-    // Live background engine telemetry (zero main-thread capture/inference!)
+    // Live background engine telemetry (zero main-thread capture/inference)
     pub lab_models: OrtModels
     pub engine_models_ready: bool = false
     pub engine_active_mode: i32 = 1i32
     pub engine_stream_running: bool = false
     pub model_error: str = ""
+    pub stream_error: str = ""
+
+    // Permission state: 0 = Off, 1 = NeedsRestart, 2 = Allowed
+    pub perm_state: i32 = 0i32
+    pub perm_stale: bool = false
+    pub perm_asked_at_ns: u64 = 0u64
     pub screen_permission: bool = false
     pub permission_requested: bool = false
+
     pub paused_until_ns: u64 = 0u64
     pub active_app_name: str = "Desktop"
     pub active_bundle_id: str = ""
     pub active_app_ignored: bool = false
+    pub last_external_app_name: str = ""
+    pub last_external_bundle_id: str = ""
     pub frames_scanned: u64 = 0u64
     pub anes_saved: u64 = 0u64
     pub regions_blurred: u64 = 0u64
@@ -110,6 +136,21 @@ pub struct UiAppState {
     pub track_latency_us: u64 = 0u64
     pub infer_latency_ms: u64 = 0u64
     pub status_note: str = ""
+
+    // Progressive disclosure, inline confirms & transient toast
+    pub show_diagnostics: bool = false
+    pub show_advanced_thresh: bool = false
+    pub confirm_reset_all: bool = false
+    pub confirm_reset_ignored: bool = false
+    pub toast_text: str = ""
+    pub toast_until_ns: u64 = 0u64
+    pub last_export_path: str = ""
+
+    // Auto-updater status (0=Idle, 1=Checking, 2=UpToDate, 3=Available, 4=Downloading, 5=Verifying, 6=ReadyToRestart, 7=Error)
+    pub upd_state: i32 = 0i32
+    pub upd_progress: i32 = 0i32
+    pub upd_version: str = ""
+    pub upd_message: str = ""
 
     // Pending side-effects executed cleanly outside `update`
     pub dirty_config: bool = false
@@ -121,10 +162,18 @@ pub struct UiAppState {
     pub pending_request_perm: bool = false
     pub pending_open_perm_settings: bool = false
     pub pending_recheck_perm: bool = false
+    pub pending_restart_app: bool = false
+    pub pending_reset_perm: bool = false
     pub pending_lab_pick: bool = false
+    pub pending_lab_paste: bool = false
+    pub pending_lab_copy: bool = false
     pub pending_lab_sample: u8 = 0u8
     pub pending_lab_rerun: bool = false
     pub pending_lab_export: bool = false
+    pub pending_reveal_config: bool = false
+    pub pending_reveal_export: bool = false
+    pub pending_check_updates: bool = false
+    pub pending_install_update: bool = false
 
     // Test Lab preview state
     pub lab_source_path: str = ""
@@ -138,7 +187,7 @@ pub struct UiAppState {
     pub lab_shields: u64 = 0u64
     pub lab_gate_risk: f32 = 0.0
     pub lab_total_ms: u64 = 0u64
-    pub lab_status: str = "Pick any manga page or try a built-in Soul Eater / Berserk sample."
+    pub lab_status: str = "Open an image file or press ⌘V to paste a screenshot."
 }
 
 pub fn is_shield_paused(s: UiAppState, now_ns: u64) -> bool {
@@ -156,13 +205,40 @@ pub fn tab_title(t: NavTab) -> str {
     }
 }
 
-priv fn engine_backend_label(s: UiAppState) -> str {
-    if !s.engine_models_ready { return "Not Loaded" }
-    match s.engine_active_mode {
-        1i32 => "Apple Neural Engine (FP16)"
-        2i32 => "CoreML All (FP16)"
-        _ => "CPU (ONNX Runtime)"
+priv fn effective_perm_state(s: UiAppState) -> i32 {
+    if s.perm_state != 0i32 {
+        s.perm_state
+    } else if s.screen_permission {
+        2i32
+    } else {
+        0i32
     }
+}
+
+priv fn engine_name_short(s: UiAppState) -> str {
+    if !s.engine_models_ready { return "Offline" }
+    match s.engine_active_mode {
+        1i32 => "Neural Engine"
+        2i32 => "CoreML"
+        _ => "CPU"
+    }
+}
+
+priv fn short_app_label(name: str) -> str {
+    if name.len() <= 18u64 {
+        return name.clone()
+    }
+    let cut = name.floor_char_boundary(17u64)
+    "${name[0..cut]}…"
+}
+
+priv fn draw_nav_group(mut v: ui.View<AppMsg>, key: str, label: str, p: UiPalette) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+        color: .Some(p.subtle)
+        pad: ui.Insets { left: 10.0, top: 10.0, right: 0.0, bottom: 2.0 }
+    })
+    v.text(key, label, st)
 }
 
 priv fn draw_sidebar_nav_item(
@@ -171,129 +247,177 @@ priv fn draw_sidebar_nav_item(
     label: str,
     sym: str,
     selected: bool,
+    show_warn_dot: bool,
     p: UiPalette,
-    msg: AppMsg
+    move msg: AppMsg
 ) {
     let row_st = v.style(ui.Style {
-        bg: .Some(if selected { p.overlay } else { ui.Color.clear() })
-        hover_bg: .Some(if selected { p.overlay } else { p.raised })
-        radius: 8.0
+        bg: .Some(if selected { p.pressed } else { ui.Color.clear() })
+        hover_bg: .Some(if selected { p.pressed } else { p.hover })
+        radius: 6.0
         corners: .Squircle
-        pad: ui.Insets.xy(10.0, 7.0)
+        pad: ui.Insets.xy(10.0, 0.0)
         transition: .Curve(motion.SNAP.enter)
     })
     let ink = if selected { p.text } else { p.muted }
-    let icon_col = if selected { p.accent } else { p.muted }
+    let icon_col = if selected { p.icon } else { p.icon_muted }
     let lbl_st = v.style(ui.Style {
         font: ui.Font.sized(13.0, if selected { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
         color: .Some(ink)
     })
-    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, gap: 9.0, align: .Center, style: row_st }) { mut v =>
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 8.0, align: .Center, style: row_st }) { mut v =>
         v.on_click(move msg)
-        v.system_symbol("ic", sym, 16.0, 13.0, ui.FACE_MEDIUM, .Color { color: icon_col })
+        v.system_symbol("ic", sym, 14.0, 12.5, ui.FACE_MEDIUM, .Color { color: icon_col })
         v.text("lbl", label, lbl_st)
+        v.space()
+        if show_warn_dot {
+            let dot_st = v.style(ui.Style {
+                bg: .Some(p.warn_signal)
+                corners: .Circle
+            })
+            v.rect("badge", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot_st })
+        }
     }
 }
 
 priv fn draw_sidebar(s: UiAppState, p: UiPalette, mut v: ui.View<AppMsg>) {
     let side_st = v.style(ui.Style {
         bg: .Some(p.sunken)
-        pad: ui.Insets { left: 12.0, top: 44.0, right: 12.0, bottom: 14.0 }
+        pad: ui.Insets { left: 12.0, top: 42.0, right: 12.0, bottom: 14.0 }
     })
     let now_ns = std.perf.now_ns()
     let paused = is_shield_paused(s, now_ns)
-    let active = s.cfg.protection.enabled && !paused && s.screen_permission && s.engine_models_ready
-    let status_col = if active { p.ok } else if s.cfg.protection.enabled && !s.screen_permission { p.warn } else { p.muted }
-    let status_txt = if active { "PROTECTED" } else if paused { "PAUSED" } else if !s.cfg.protection.enabled { "OFF" } else { "STANDBY" }
-    let sub_txt = if active {
-        if s.track_latency_us > 0u64 {
-            "${fmt_track_us(s.track_latency_us)} · ${if s.engine_active_mode > 0i32 { "ANE" } else { "CPU" }}"
-        } else {
-            if s.engine_active_mode > 0i32 { "0% Idle · ANE" } else { "Ready · CPU" }
-        }
-    } else if !s.screen_permission {
-        "Needs access"
-    } else if paused {
-        "Click to resume"
+    let perm = effective_perm_state(s)
+    let active = s.config.protection.enabled && !paused && perm == 2i32 && s.engine_models_ready
+    let status_dot = if active {
+        p.ok_signal
+    } else if perm == 1i32 {
+        p.warn_signal
+    } else if s.config.protection.enabled && perm != 2i32 {
+        p.warn_signal
     } else {
-        "Click to arm"
+        p.subtle
+    }
+    let status_label = if active {
+        "Protecting"
+    } else if paused {
+        "Paused"
+    } else if perm == 1i32 {
+        "Restart needed"
+    } else if perm != 2i32 {
+        "Needs access"
+    } else if !s.config.protection.enabled {
+        "Off"
+    } else {
+        "Idle"
     }
 
-    v.col("sidebar", ui.Box { w: .Fixed { pt: 204.0 }, h: .Fill, gap: 4.0, style: side_st }) { mut v =>
-        // Brand Header (renders the actual Mango app logo!)
-        let brand_pad = v.style(ui.Style { pad: ui.Insets { left: 4.0, top: 0.0, right: 4.0, bottom: 12.0 } })
+    v.col("sidebar", ui.Box { w: .Fixed { pt: 212.0 }, h: .Fill, gap: 2.0, style: side_st }) { mut v =>
+        // Brand Header
+        let brand_pad = v.style(ui.Style { pad: ui.Insets { left: 6.0, top: 0.0, right: 4.0, bottom: 8.0 } })
         v.row("brand", ui.Box { w: .Fill, h: .Hug, gap: 9.0, align: .Center, style: brand_pad }) { mut v =>
             if !s.logo_id.is_none() {
                 let logo_st = v.style(ui.Style {
                     border_w: 1.0
                     border: .Some(p.border)
-                    radius: 7.0
+                    radius: 6.0
                     corners: .Rounded
                     clip_children: true
                 })
-                v.image_styled("mark_img", ui.Size { w: 28.0, h: 28.0 }, s.logo_id, logo_st)
+                v.image_styled("mark_img", ui.Size { w: 24.0, h: 24.0 }, s.logo_id, logo_st)
             } else {
                 let badge_st = v.style(ui.Style {
-                    bg: .Some(p.accent_soft)
+                    bg: .Some(p.overlay)
                     border_w: 1.0
-                    border: .Some(p.accent.with_alpha(0.40))
-                    radius: 7.0
+                    border: .Some(p.border)
+                    radius: 6.0
                     corners: .Squircle
                 })
-                v.row("mark", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: badge_st }) { mut v =>
-                    v.system_symbol("ic", "shield.lefthalf.filled", 15.0, 13.0, ui.FACE_SEMIBOLD, .Color { color: p.accent })
+                v.row("mark", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: badge_st }) { mut v =>
+                    v.system_symbol("ic", "shield.lefthalf.filled", 13.0, 12.0, ui.FACE_MEDIUM, .Color { color: p.icon })
                 }
             }
             v.col("title_col", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
                 let title_st = v.style(ui.Style {
-                    font: ui.Font.sized(14.5, ui.FACE_SEMIBOLD)
+                    font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
                     color: .Some(p.text)
                 })
-                let ver_st = v.style(ui.Style {
-                    font: ui.Font.sized(10.5, ui.FACE_TABULAR_MONO)
+                let sub_st = v.style(ui.Style {
+                    font: ui.Font.sized(11.0, ui.FACE_REGULAR)
                     color: .Some(p.subtle)
                 })
                 v.text("nm", "Mango", title_st)
-                v.text("ver", "v0.3 · Live Shield", ver_st)
+                v.text("ver", "Shield", sub_st)
             }
         }
 
-        draw_sidebar_nav_item(mut v, "nav_live", "Live Shield", "shield.fill", s.tab == .LiveShield, p, AppMsg.SelectTab(.LiveShield))
-        draw_sidebar_nav_item(mut v, "nav_det", "Detection", "eye.fill", s.tab == .Detection, p, AppMsg.SelectTab(.Detection))
-        draw_sidebar_nav_item(mut v, "nav_blur", "Blur Style", "sparkles", s.tab == .BlurStyle, p, AppMsg.SelectTab(.BlurStyle))
-        draw_sidebar_nav_item(mut v, "nav_sys", "Apps & System", "macwindow", s.tab == .AppsSystem, p, AppMsg.SelectTab(.AppsSystem))
-        draw_sidebar_nav_item(mut v, "nav_app", "Appearance", "paintbrush.fill", s.tab == .Appearance, p, AppMsg.SelectTab(.Appearance))
-        draw_sidebar_nav_item(mut v, "nav_lab", "Test Lab", "flask.fill", s.tab == .TestLab, p, AppMsg.SelectTab(.TestLab))
+        draw_nav_group(mut v, "grp_prot", "Protection", p)
+        draw_sidebar_nav_item(mut v, "nav_live", "Live Shield", "shield", s.tab == .LiveShield, perm != 2i32, p, AppMsg.SelectTab(.LiveShield))
+        draw_sidebar_nav_item(mut v, "nav_lab", "Test Lab", "photo.on.rectangle", s.tab == .TestLab, false, p, AppMsg.SelectTab(.TestLab))
+
+        draw_nav_group(mut v, "grp_tune", "Tuning", p)
+        draw_sidebar_nav_item(mut v, "nav_det", "Detection", "eye", s.tab == .Detection, false, p, AppMsg.SelectTab(.Detection))
+        draw_sidebar_nav_item(mut v, "nav_blur", "Blur Style", "circle.dotted", s.tab == .BlurStyle, false, p, AppMsg.SelectTab(.BlurStyle))
+
+        draw_nav_group(mut v, "grp_sys", "System", p)
+        draw_sidebar_nav_item(mut v, "nav_sys", "Apps & System", "macwindow", s.tab == .AppsSystem, false, p, AppMsg.SelectTab(.AppsSystem))
+        draw_sidebar_nav_item(mut v, "nav_app", "Appearance", "paintbrush", s.tab == .Appearance, false, p, AppMsg.SelectTab(.Appearance))
 
         v.space()
 
-        // Interactive bottom live status pill
-        let pill_st = v.style(ui.Style {
-            bg: .Some(p.raised)
-            hover_bg: .Some(p.overlay)
-            border_w: 1.0
-            border: .Some(p.border)
-            radius: 10.0
+        let foot_div_st = v.style(ui.Style { bg: .Some(p.divider) })
+        v.rect("foot_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: foot_div_st })
+
+        v.spacer("foot_sp0", .Fixed { pt: 1.0 }, .Fixed { pt: 8.0 })
+
+        // Quiet clickable status line
+        let st_row_st = v.style(ui.Style {
+            hover_bg: .Some(p.hover)
+            radius: 6.0
             corners: .Squircle
-            pad: ui.Insets.xy(10.0, 9.0)
+            pad: ui.Insets.xy(8.0, 0.0)
             transition: .Curve(motion.SNAP.enter)
         })
-        v.row("live_pill", ui.Box { w: .Fill, h: .Hug, gap: 9.0, align: .Center, style: pill_st }) { mut v =>
-            v.on_click(if paused { AppMsg.ResumeNow } else { AppMsg.ToggleProtection })
-            let dot_st = v.style(ui.Style { bg: .Some(status_col), corners: .Circle })
-            v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot_st })
-            v.col("st_col", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
-                let st_lbl = v.style(ui.Style {
-                    font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
-                    color: .Some(status_col)
-                })
-                let sub_lbl = v.style(ui.Style {
-                    font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO)
-                    color: .Some(p.muted)
-                })
-                v.text("st", status_txt, st_lbl)
-                v.text("sub", sub_txt, sub_lbl)
+        let status_action = if paused {
+            AppMsg.ResumeNow
+        } else if perm == 1i32 {
+            AppMsg.RestartApp
+        } else if perm != 2i32 {
+            AppMsg.SelectTab(.LiveShield)
+        } else {
+            AppMsg.ToggleProtection
+        }
+        v.row("status_line", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, gap: 8.0, align: .Center, style: st_row_st }) { mut v =>
+            v.on_click(move status_action)
+            let dot_st = v.style(ui.Style { bg: .Some(status_dot), corners: .Circle })
+            v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot_st })
+            let st_lbl = v.style(ui.Style {
+                font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+                color: .Some(p.muted)
+            })
+            v.text("st", status_label, st_lbl)
+        }
+
+        v.spacer("foot_sp1", .Fixed { pt: 1.0 }, .Fixed { pt: 6.0 })
+
+        // Compact Light / Dark switch
+        v.row("theme_row", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v =>
+            let th_labels: [str; 2] = ["Light", "Dark"]
+            let active_ix: u64 = if s.config.appearance.theme == .Dark { 1u64 } else { 0u64 }
+            themed_segments(mut v, "seg_side_theme", th_labels, active_ix, 184.0, p) { ix =>
+                AppMsg.SetTheme(if ix == 0u64 { 1u64 } else { 0u64 })
             }
+        }
+
+        v.spacer("foot_sp2", .Fixed { pt: 1.0 }, .Fixed { pt: 6.0 })
+
+        let ver_pad = v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 0.0 } })
+        let ver_st = v.style(ui.Style {
+            font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+            color: .Some(p.subtle)
+        })
+        v.row("ver_row", ui.Box { w: .Fill, h: .Hug, style: ver_pad }) { mut v =>
+            v.text("ver_lbl", "Version 0.3", ver_st)
         }
     }
 }
@@ -301,313 +425,489 @@ priv fn draw_sidebar(s: UiAppState, p: UiPalette, mut v: ui.View<AppMsg>) {
 priv fn draw_tab_live_shield(s: UiAppState, p: UiPalette, mut v: ui.View<AppMsg>) {
     let now_ns = std.perf.now_ns()
     let paused = is_shield_paused(s, now_ns)
+    let perm = effective_perm_state(s)
 
-    if !s.screen_permission {
-        let msg = if s.permission_requested {
-            "Enable Mango in Screen & System Audio Recording, then click Re-check or relaunch Mango."
-        } else {
-            "Mango captures screen frames 100% locally via ScreenCaptureKit to track and blur explicit manga parts in real time across any app. Frames never leave your Mac."
+    // 3-state Permission Callout (shown ONLY when not Allowed)
+    if perm == 1i32 {
+        status_callout(
+            mut v,
+            "perm_restart",
+            "Turns on when Mango restarts",
+            "Screen recording access was granted. Restart Mango to start blurring.",
+            p.warn_signal,
+            p.warn_ink,
+            p
+        ) { mut v =>
+            themed_button(mut v, "btn_restart", "Restart Mango", .Primary, p, AppMsg.RestartApp)
+            themed_button(mut v, "btn_recheck_r", "Check again", .Secondary, p, AppMsg.RecheckPermission)
         }
-        status_banner(mut v, "perm_banner", "Screen Recording Permission Required", msg, p.warn, p) { mut v =>
-            themed_button(mut v, "btn_grant", "Grant Screen Access", .Primary, p, AppMsg.RequestPermission)
-            themed_button(mut v, "btn_open_sys", "Open System Settings", .Secondary, p, AppMsg.OpenPermissionSettings)
-            themed_button(mut v, "btn_recheck", "Re-check", .Secondary, p, AppMsg.RecheckPermission)
+    } else if perm != 2i32 && s.perm_stale {
+        status_callout(
+            mut v,
+            "perm_stale",
+            "An older Mango entry can keep this off",
+            "Reset the old permission entry and allow Mango again in System Settings.",
+            p.warn_signal,
+            p.warn_ink,
+            p
+        ) { mut v =>
+            themed_button(mut v, "btn_fix_perm", "Fix it", .Primary, p, AppMsg.ResetPermission)
+            themed_button(mut v, "btn_open_sys_s", "Open Settings", .Secondary, p, AppMsg.OpenPermissionSettings)
+            themed_button(mut v, "btn_recheck_s", "Check again", .Ghost, p, AppMsg.RecheckPermission)
+        }
+    } else if perm != 2i32 {
+        status_callout(
+            mut v,
+            "perm_needed",
+            "Screen recording needed",
+            "Needed to blur explicit panels in other apps. Everything stays on this Mac.",
+            p.warn_signal,
+            p.warn_ink,
+            p
+        ) { mut v =>
+            themed_button(mut v, "btn_grant", "Allow…", .Primary, p, AppMsg.RequestPermission)
+            themed_button(mut v, "btn_open_sys", "Open Settings", .Secondary, p, AppMsg.OpenPermissionSettings)
+            themed_button(mut v, "btn_recheck", "Check again", .Ghost, p, AppMsg.RecheckPermission)
         }
     }
 
+    // Missing Models Callout (only when broken)
     if !s.engine_models_ready {
-        let err = if s.model_error.is_empty() {
-            "ONNX models were not found in ~/.cache/mango/models. Run scripts/fetch_models.sh and click Reload."
-        } else {
-            s.model_error.clone()
-        }
-        status_banner(mut v, "model_banner", "AI Models Not Loaded", err, p.danger, p) { mut v =>
-            themed_button(mut v, "btn_reload_m", "Reload Models", .Primary, p, AppMsg.ReloadModels)
+        status_callout(
+            mut v,
+            "model_banner",
+            "Detection models missing",
+            "Local models were not found. Download them, then click Reload.",
+            p.danger_signal,
+            p.danger_ink,
+            p
+        ) { mut v =>
+            themed_button(mut v, "btn_reload_m", "Reload", .Primary, p, AppMsg.ReloadModels)
         }
     }
 
-    // Telemetry strip
-    let saved_pct: u64 = if s.frames_scanned > 0u64 {
-        (s.anes_saved * 100u64) / s.frames_scanned
-    } else {
-        87u64
-    }
-    let track_str = if s.track_latency_us > 0u64 { fmt_track_us(s.track_latency_us) } else { "0.23 ms" }
-    let engine_short = if !s.engine_models_ready {
-        "Offline"
-    } else if s.engine_active_mode == 1i32 {
-        "M5 ANE"
-    } else if s.engine_active_mode == 2i32 {
-        "CoreML"
-    } else {
-        "CPU"
-    }
-    v.row("metrics", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
-        metric_card(mut v, "m_trk", "Track Latency", track_str, p.ok, p)
-        metric_card(mut v, "m_sav", "ANE Calls Saved", "${saved_pct}%", p.accent, p)
-        metric_card(mut v, "m_reg", "Regions Blurred", "${s.regions_blurred}", p.text, p)
-        metric_card(mut v, "m_eng", "Compute Engine", engine_short, p.text, p)
+    // Stream Error Callout (only when broken)
+    if !s.stream_error.is_empty() {
+        status_callout(
+            mut v,
+            "stream_banner",
+            "Screen capture stopped",
+            s.stream_error.clone(),
+            p.danger_signal,
+            p.danger_ink,
+            p
+        ) { mut v =>
+            themed_button(mut v, "btn_retry_stream", "Restart Mango", .Primary, p, AppMsg.RestartApp)
+        }
     }
 
-    // Master Controls Card
-    section_label(mut v, "sec_ctrl", "Shield Controls", p)
-    group_card(mut v, "card_ctrl", p) { mut v =>
-        setting_row(mut v, "row_master", "Live Screen Protection", "Background SCStream + live GPU blur overlay across every browser and reader.", p) { mut v =>
-            themed_switch(mut v, "sw_master", s.cfg.protection.enabled, p, AppMsg.ToggleProtection)
-        }
-        card_divider(mut v, "d0", p)
-        setting_row(mut v, "row_trk", "Scroll-Delta Blur Tracking", "Shifts active blurs at 60–120 Hz via 0.23 ms vDSP phase tracking instead of re-running AI every scroll tick.", p) { mut v =>
-            themed_switch(mut v, "sw_trk", s.cfg.protection.scroll_tracking, p, AppMsg.ToggleScrollTracking)
-        }
-        card_divider(mut v, "d1", p)
-        setting_row(mut v, "row_pause", "Quick Pause", if paused { "Shield is temporarily paused (0% CPU). Resume anytime." } else { "Temporarily pause live blurring without quitting." }, p) { mut v =>
-            v.row("p_btns", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                if paused {
-                    themed_button(mut v, "b_res", "Resume Now", .Primary, p, AppMsg.ResumeNow)
-                } else {
-                    themed_button(mut v, "b_p5", "Pause 5m", .Secondary, p, AppMsg.PauseMinutes(5u64))
-                    themed_button(mut v, "b_p15", "Pause 15m", .Secondary, p, AppMsg.PauseMinutes(15u64))
+    // Protection Card
+    v.col("sec_prot_grp", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        section_label(mut v, "sec_prot", "Protection", p)
+        group_card(mut v, "card_prot", p) { mut v =>
+            setting_row(mut v, "row_master", "Live protection", "Blur explicit panels in browsers and readers.", p) { mut v =>
+                themed_switch(mut v, "sw_master", s.config.protection.enabled, p, AppMsg.ToggleProtection)
+            }
+            card_divider(mut v, "d0", p)
+            setting_row(mut v, "row_trk", "Follow scrolling", "Keep blurs locked to panels as you scroll.", p) { mut v =>
+                themed_switch(mut v, "sw_trk", s.config.protection.scroll_tracking, p, AppMsg.ToggleScrollTracking)
+            }
+            card_divider(mut v, "d1", p)
+            setting_row(mut v, "row_pause", "Pause", if paused { "Protection is paused. Resume whenever you are ready." } else { "" }, p) { mut v =>
+                v.row("p_btns", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    if paused {
+                        themed_button(mut v, "b_res", "Resume", .Primary, p, AppMsg.ResumeNow)
+                    } else {
+                        themed_button(mut v, "b_p5", "5m", .Secondary, p, AppMsg.PauseMinutes(5u64))
+                        themed_button(mut v, "b_p15", "15m", .Secondary, p, AppMsg.PauseMinutes(15u64))
+                    }
                 }
             }
-        }
-        card_divider(mut v, "d2", p)
-        setting_row(mut v, "row_disp", "Target Display", "Choose which monitor the floating GPU blur overlay follows.", p) { mut v =>
-            let d_labels: [str; 2] = ["Under Cursor", "Main Display"]
-            themed_segments(mut v, "seg_disp", d_labels, s.cfg.protection.display_mode.to_u64(), 220.0, p) { ix => AppMsg.SetDisplayMode(ix) }
+            card_divider(mut v, "d2", p)
+            setting_row(mut v, "row_disp", "Display", "", p) { mut v =>
+                let d_labels: [str; 2] = ["Under cursor", "Main display"]
+                themed_segments(mut v, "seg_disp", d_labels, s.config.protection.display_mode.to_u64(), 212.0, p) { ix => AppMsg.SetDisplayMode(ix) }
+            }
         }
     }
 
-    // Live Reading Context Card
-    section_label(mut v, "sec_ctx", "Active Reading Context", p)
-    group_card(mut v, "card_ctx", p) { mut v =>
-        let app_sub = if s.active_app_ignored {
-            "Ignored — SCStream automatically suspended (0% CPU) while this app is focused."
-        } else {
-            "Zero-copy ScreenCaptureKit stream + GPU CABackdropLayer active."
-        }
-        setting_row(mut v, "row_app", "Frontmost Application", app_sub, p) { mut v =>
-            let badge_st = v.style(ui.Style {
-                bg: .Some(p.overlay)
-                border_w: 1.0
-                border: .Some(p.border)
-                radius: 7.0
-                corners: .Squircle
-                pad: ui.Insets.xy(10.0, 5.0)
-            })
-            let txt_st = v.style(ui.Style {
-                font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
-                color: .Some(p.text)
-            })
-            v.row("app_chip", ui.Box { w: .Hug, h: .Hug, style: badge_st }) { mut v =>
-                v.text("nm", s.active_app_name, txt_st)
+    // Active App Card
+    v.col("sec_app_grp", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        section_label(mut v, "sec_app", "Active app", p)
+        group_card(mut v, "card_app", p) { mut v =>
+            let app_sub = if s.active_app_ignored {
+                "Paused for this app"
+            } else if s.config.protection.enabled && !paused && perm == 2i32 {
+                "Active"
+            } else {
+                "Idle"
+            }
+            setting_row(mut v, "row_app", "Currently viewing", app_sub, p) { mut v =>
+                let badge_st = v.style(ui.Style {
+                    bg: .Some(p.overlay)
+                    border_w: 1.0
+                    border: .Some(p.border)
+                    radius: 6.0
+                    corners: .Squircle
+                    pad: ui.Insets.xy(10.0, 4.0)
+                })
+                let txt_st = v.style(ui.Style {
+                    font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+                    color: .Some(p.text)
+                })
+                v.row("app_chip", ui.Box { w: .Hug, h: .Hug, style: badge_st }) { mut v =>
+                    v.text("nm", s.active_app_name, txt_st)
+                }
+            }
+            card_divider(mut v, "d3", p)
+            setting_row(mut v, "row_ov", "Active blurs", "", p) { mut v =>
+                let ov_str = if s.active_overlay_regions == 0u64 {
+                    "0"
+                } else if s.active_overlay_regions == 1u64 {
+                    "1 region"
+                } else {
+                    "${s.active_overlay_regions} regions"
+                }
+                let val_st = v.style(ui.Style {
+                    font: ui.Font.sized(12.5, ui.FACE_TABULAR_MONO)
+                    color: .Some(if s.active_overlay_regions > 0u64 { p.text } else { p.muted })
+                })
+                v.text("ov_cnt", ov_str, val_st)
             }
         }
-        card_divider(mut v, "d3", p)
-        setting_row(mut v, "row_ov", "Active Blur Regions On Screen", "Floating click-through GPU overlay regions locked to current scroll.", p) { mut v =>
+    }
+
+    // Collapsed Diagnostics Disclosure Card
+    let saved_str = if s.frames_scanned > 0u64 {
+        let pct = (s.anes_saved * 100u64) / s.frames_scanned
+        "${pct}%"
+    } else {
+        "—"
+    }
+    let diag_summary = "${if s.engine_stream_running { "Running" } else { "Idle" }} · ${engine_name_short(s)}"
+    group_card(mut v, "card_diag", p) { mut v =>
+        disclosure_row(mut v, "diag", "Diagnostics", diag_summary, s.show_diagnostics, p, AppMsg.ToggleDiagnostics) { mut v =>
             let val_st = v.style(ui.Style {
-                font: ui.Font.sized(13.0, ui.FACE_TABULAR_MONO)
-                color: .Some(if s.active_overlay_regions > 0u64 { p.accent } else { p.muted })
+                font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO)
+                color: .Some(p.text)
             })
-            v.text("ov_cnt", "${s.active_overlay_regions} regions", val_st)
+            let muted_val_st = v.style(ui.Style {
+                font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO)
+                color: .Some(p.muted)
+            })
+            setting_row(mut v, "dg_trk", "Scroll tracking", "", p) { mut v =>
+                v.text("v", fmt_track_us(s.track_latency_us), if s.track_latency_us > 0u64 { val_st } else { muted_val_st })
+            }
+            card_divider(mut v, "dg1", p)
+            setting_row(mut v, "dg_frm", "Frames scanned", "", p) { mut v =>
+                v.text("v", "${s.frames_scanned}", if s.frames_scanned > 0u64 { val_st } else { muted_val_st })
+            }
+            card_divider(mut v, "dg2", p)
+            setting_row(mut v, "dg_skip", "AI skips", "", p) { mut v =>
+                v.text("v", saved_str, if s.frames_scanned > 0u64 { val_st } else { muted_val_st })
+            }
+            card_divider(mut v, "dg3", p)
+            setting_row(mut v, "dg_eng", "Compute engine", "", p) { mut v =>
+                v.text("v", engine_name_short(s), val_st)
+            }
         }
     }
 }
 
 priv fn draw_tab_detection(s: UiAppState, p: UiPalette, mut v: ui.View<AppMsg>) {
-    section_label(mut v, "sec_parts", "Explicit Body Parts to Blur (YOLO11m aa24)", p)
-    group_card(mut v, "card_parts", p) { mut v =>
-        setting_row(mut v, "p_boob", "Exposed Breasts", "Detects bare breasts while leaving clothed chests untouched.", p) { mut v =>
-            themed_switch(mut v, "sw_boob", s.cfg.detection.parts.breasts, p, AppMsg.TogglePartBreasts)
-        }
-        card_divider(mut v, "dp1", p)
-        setting_row(mut v, "p_side", "Side-Boob & Partial Chest", "Blurs side-profile bare breast exposures in profile panels.", p) { mut v =>
-            themed_switch(mut v, "sw_side", s.cfg.detection.parts.side_boob, p, AppMsg.TogglePartSideBoob)
-        }
-        card_divider(mut v, "dp2", p)
-        setting_row(mut v, "p_ass", "Bare Buttocks", "Blurs bare buttocks while keeping legs and backgrounds sharp.", p) { mut v =>
-            themed_switch(mut v, "sw_ass", s.cfg.detection.parts.buttocks, p, AppMsg.TogglePartButtocks)
-        }
-        card_divider(mut v, "dp3", p)
-        setting_row(mut v, "p_crotch", "Bare Crotch", "Blurs bare lower-body nudity without merging across the torso.", p) { mut v =>
-            themed_switch(mut v, "sw_crotch", s.cfg.detection.parts.crotch, p, AppMsg.TogglePartCrotch)
-        }
-    }
-
-    section_label(mut v, "sec_thresh", "Thresholds & Precision", p)
-    group_card(mut v, "card_thresh", p) { mut v =>
-        setting_row(mut v, "t_gate", "Gatekeeper Sensitivity", "anime_rating_mnv3_v1 (1.16 ms ANE). Lower catches subtle panels; default 0.35.", p) { mut v =>
-            themed_slider(mut v, "sl_gate", s.cfg.detection.gate_thresh, 0.15, 0.75, 0.05, 165.0, fmt_f32_2(s.cfg.detection.gate_thresh), p) { val => AppMsg.SetGateThresh(val) }
-        }
-        card_divider(mut v, "dt1", p)
-        setting_row(mut v, "t_det", "Detection Confidence", "Minimum confidence for YOLO11m aa24 to blur a region (default 0.45).", p) { mut v =>
-            themed_slider(mut v, "sl_det", s.cfg.detection.det_thresh, 0.25, 0.80, 0.05, 165.0, fmt_f32_2(s.cfg.detection.det_thresh), p) { val => AppMsg.SetDetThresh(val) }
-        }
-        card_divider(mut v, "dt2", p)
-        setting_row(mut v, "t_panel", "Panel Refinement Threshold", "Confidence threshold inside zoomed manga panel crops (default 0.34).", p) { mut v =>
-            themed_slider(mut v, "sl_panel", s.cfg.detection.panel_det_thresh, 0.20, 0.75, 0.02, 165.0, fmt_f32_2(s.cfg.detection.panel_det_thresh), p) { val => AppMsg.SetPanelThresh(val) }
+    v.col("sec_parts_grp", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        section_label(mut v, "sec_parts", "What to blur", p)
+        group_card(mut v, "card_parts", p) { mut v =>
+            setting_row(mut v, "p_boob", "Exposed breasts", "", p) { mut v =>
+                themed_switch(mut v, "sw_boob", s.config.detection.parts.breasts, p, AppMsg.TogglePartBreasts)
+            }
+            card_divider(mut v, "dp1", p)
+            setting_row(mut v, "p_side", "Side-profile chest", "", p) { mut v =>
+                themed_switch(mut v, "sw_side", s.config.detection.parts.side_boob, p, AppMsg.TogglePartSideBoob)
+            }
+            card_divider(mut v, "dp2", p)
+            setting_row(mut v, "p_ass", "Bare buttocks", "", p) { mut v =>
+                themed_switch(mut v, "sw_ass", s.config.detection.parts.buttocks, p, AppMsg.TogglePartButtocks)
+            }
+            card_divider(mut v, "dp3", p)
+            setting_row(mut v, "p_crotch", "Lower-body nudity", "", p) { mut v =>
+                themed_switch(mut v, "sw_crotch", s.config.detection.parts.crotch, p, AppMsg.TogglePartCrotch)
+            }
         }
     }
 
-    section_label(mut v, "sec_shields", "Keep-Clear Shields & Smart Precision", p)
-    group_card(mut v, "card_shields", p) { mut v =>
-        setting_row(mut v, "sh_veto", "Male-Chest False-Blur Veto", "Nevermore verifier suppresses shirtless male chests (0/155 SFW false blurs on Soul Eater + Berserk).", p) { mut v =>
-            themed_switch(mut v, "sw_veto", s.cfg.detection.male_chest_veto, p, AppMsg.ToggleMaleChestVeto)
+    v.col("sec_sens_grp", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        section_label(mut v, "sec_sens", "Sensitivity", p)
+        group_card(mut v, "card_sens", p) { mut v =>
+            let preset_ix = sensitivity_preset_index(s.config.detection)
+            setting_row(mut v, "s_level", "Detection level", "Higher levels catch more subtle panels.", p) { mut v =>
+                let lvls: [str; 3] = ["Light", "Balanced", "Strict"]
+                themed_segments(mut v, "seg_sens", lvls, preset_ix, 216.0, p) { ix => AppMsg.SetSensitivityPreset(ix) }
+            }
+            card_divider(mut v, "dt0", p)
+            let adv_sum = "Gate ${fmt_f32_2(s.config.detection.gate_thresh)} · Det ${fmt_f32_2(s.config.detection.det_thresh)}"
+            disclosure_row(mut v, "adv_thresh", "Advanced thresholds", adv_sum, s.show_advanced_thresh, p, AppMsg.ToggleAdvancedThresholds) { mut v =>
+                setting_row(mut v, "t_gate", "Gatekeeper", "Lower values send more panels to detailed detection.", p) { mut v =>
+                    themed_slider(mut v, "sl_gate", s.config.detection.gate_thresh, 0.05, 0.75, 0.05, 160.0, fmt_f32_2(s.config.detection.gate_thresh), p) { val => AppMsg.SetGateThresh(val) }
+                }
+                card_divider(mut v, "dt1", p)
+                setting_row(mut v, "t_det", "Detection confidence", "Minimum confidence required to blur a region.", p) { mut v =>
+                    themed_slider(mut v, "sl_det", s.config.detection.det_thresh, 0.25, 0.80, 0.05, 160.0, fmt_f32_2(s.config.detection.det_thresh), p) { val => AppMsg.SetDetThresh(val) }
+                }
+                card_divider(mut v, "dt2", p)
+                setting_row(mut v, "t_panel", "Panel refinement", "Confidence inside zoomed manga panel crops.", p) { mut v =>
+                    themed_slider(mut v, "sl_panel", s.config.detection.panel_det_thresh, 0.20, 0.75, 0.02, 160.0, fmt_f32_2(s.config.detection.panel_det_thresh), p) { val => AppMsg.SetPanelThresh(val) }
+                }
+            }
         }
-        card_divider(mut v, "ds0", p)
-        setting_row(mut v, "sh_bub", "Speech-Bubble Shield (3.4 ms ANE)", "Marco balloon model cuts out oval speech bubbles so overlapping dialogue stays 100% crisp.", p) { mut v =>
-            themed_switch(mut v, "sw_bub", s.cfg.detection.shields.protect_bubbles, p, AppMsg.ToggleProtectBubbles)
-        }
-        card_divider(mut v, "ds1", p)
-        setting_row(mut v, "sh_txt", "Text & SFX Shield", "Protects manga dialogue and sound-effect lettering from blurring.", p) { mut v =>
-            themed_switch(mut v, "sw_txt", s.cfg.detection.shields.protect_text, p, AppMsg.ToggleProtectText)
-        }
-        card_divider(mut v, "ds2", p)
-        setting_row(mut v, "sh_face", "Character Face Shield", "Keeps character faces crisp even when explicit panels sit close below.", p) { mut v =>
-            themed_switch(mut v, "sw_face", s.cfg.detection.shields.protect_faces, p, AppMsg.ToggleProtectFaces)
-        }
-        card_divider(mut v, "ds3", p)
-        setting_row(mut v, "sh_deep", "Deep Panel Scan", "Splits high-risk pages into individual panels to catch tiny background nudity and dark seinen scenes.", p) { mut v =>
-            themed_switch(mut v, "sw_deep", s.cfg.detection.deep_panel_scan, p, AppMsg.ToggleDeepPanelScan)
-        }
-        card_divider(mut v, "ds4", p)
-        setting_row(mut v, "sh_seinen", "Strict Dark-Seinen Fallback", "Extra aggressive fallback for heavy 1980s/90s cross-hatched dark scenes.", p) { mut v =>
-            themed_switch(mut v, "sw_seinen", s.cfg.detection.strict_seinen_fallback, p, AppMsg.ToggleStrictSeinen)
+    }
+
+    v.col("sec_clear_grp", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        section_label(mut v, "sec_clear", "Keep clear", p)
+        group_card(mut v, "card_clear", p) { mut v =>
+            setting_row(mut v, "sh_veto", "Skip male chests", "Avoids blurring shirtless male characters.", p) { mut v =>
+                themed_switch(mut v, "sw_veto", s.config.detection.male_chest_veto, p, AppMsg.ToggleMaleChestVeto)
+            }
+            card_divider(mut v, "ds0", p)
+            setting_row(mut v, "sh_bub", "Protect speech bubbles", "Keep dialogue readable when it overlaps a blur.", p) { mut v =>
+                themed_switch(mut v, "sw_bub", s.config.detection.shields.protect_bubbles, p, AppMsg.ToggleProtectBubbles)
+            }
+            card_divider(mut v, "ds1", p)
+            setting_row(mut v, "sh_txt", "Protect dialogue text", "Avoid blurring lettering and sound effects.", p) { mut v =>
+                themed_switch(mut v, "sw_txt", s.config.detection.shields.protect_text, p, AppMsg.ToggleProtectText)
+            }
+            card_divider(mut v, "ds2", p)
+            setting_row(mut v, "sh_face", "Protect character faces", "", p) { mut v =>
+                themed_switch(mut v, "sw_face", s.config.detection.shields.protect_faces, p, AppMsg.ToggleProtectFaces)
+            }
+            card_divider(mut v, "ds3", p)
+            setting_row(mut v, "sh_deep", "Deep panel scan", "Inspect individual panels to catch small background details.", p) { mut v =>
+                themed_switch(mut v, "sw_deep", s.config.detection.deep_panel_scan, p, AppMsg.ToggleDeepPanelScan)
+            }
+            card_divider(mut v, "ds4", p)
+            setting_row(mut v, "sh_seinen", "Dark-manga boost", "Extra sensitivity for heavy cross-hatched or low-contrast art.", p) { mut v =>
+                themed_switch(mut v, "sw_seinen", s.config.detection.strict_seinen_fallback, p, AppMsg.ToggleStrictSeinen)
+            }
         }
     }
 }
 
 priv fn draw_tab_blur_style(s: UiAppState, p: UiPalette, mut v: ui.View<AppMsg>) {
-    let style_desc = match s.cfg.blur.style {
-        .Gaussian => "Live GPU CABackdropLayer Gaussian blur — 120 Hz smooth, 0% CPU blur cost."
-        .FrostedSteam => "Classic luminous manga steam haze — blends naturally into bright B&W pages."
-        .PixelMosaic => "Crisp retro pixel mosaic tiles confined cleanly inside feathered contours."
-        .SoftDim => "Subtle dark obsidian veil — matches dark-mode readers and late-night browsing."
+    let style_desc = match s.config.blur.style {
+        .Gaussian => "Smooth blur that blends softly into the page."
+        .FrostedSteam => "Soft luminous haze suited to bright monochrome pages."
+        .PixelMosaic => "Crisp mosaic tiles inside feathered contours."
+        .SoftDim => "Subtle dark veil suited to night-time reading."
     }
 
-    section_label(mut v, "sec_style", "Visual Censor Style", p)
-    group_card(mut v, "card_style", p) { mut v =>
-        setting_row(mut v, "r_mode", "Blur Treatment", style_desc, p) { mut v =>
-            let styles: [str; 4] = ["Gaussian", "Steam", "Mosaic", "Soft Dim"]
-            themed_segments(mut v, "seg_style", styles, s.cfg.blur.style.to_index(), 296.0, p) { ix => AppMsg.SetBlurStyle(ix) }
-        }
-    }
-
-    section_label(mut v, "sec_geom", "Strength & Contour Feathering", p)
-    group_card(mut v, "card_geom", p) { mut v =>
-        setting_row(mut v, "r_rad", "Blur Radius", "Strength of GPU/Gaussian blur kernel in pixels (default 22 px).", p) { mut v =>
-            themed_slider(mut v, "sl_rad", s.cfg.blur.radius.to_f32(), 6.0, 48.0, 2.0, 165.0, "${s.cfg.blur.radius} px", p) { val => AppMsg.SetBlurRadius(val) }
-        }
-        card_divider(mut v, "db1", p)
-        setting_row(mut v, "r_fth", "Edge Feathering", "Soft fade width around each superellipse contour (default 12 px).", p) { mut v =>
-            themed_slider(mut v, "sl_fth", s.cfg.blur.feather_px.to_f32(), 0.0, 32.0, 2.0, 165.0, "${s.cfg.blur.feather_px} px", p) { val => AppMsg.SetFeatherPx(val) }
-        }
-        card_divider(mut v, "db2", p)
-        setting_row(mut v, "r_pad", "Region Padding", "Expand or tighten blur contours around each detected body part.", p) { mut v =>
-            let pad_str = if s.cfg.blur.padding_px >= 0i32 { "+${s.cfg.blur.padding_px} px" } else { "${s.cfg.blur.padding_px} px" }
-            themed_slider(mut v, "sl_pad", s.cfg.blur.padding_px.to_f32(), -8.0, 32.0, 2.0, 165.0, pad_str, p) { val => AppMsg.SetPaddingPx(val) }
-        }
-        card_divider(mut v, "db3", p)
-        setting_row(mut v, "r_mos", "Mosaic Block Size", "Tile size when Pixel Mosaic style is active.", p) { mut v =>
-            themed_slider(mut v, "sl_mos", s.cfg.blur.mosaic_block_size.to_f32(), 6.0, 32.0, 2.0, 165.0, "${s.cfg.blur.mosaic_block_size} px", p) { val => AppMsg.SetMosaicBlock(val) }
-        }
-        card_divider(mut v, "db4", p)
-        setting_row(mut v, "r_dim", "Soft Dim Opacity", "Dark veil strength when Soft Dim style is active.", p) { mut v =>
-            let pct = std.f32.round(s.cfg.blur.dim_opacity * 100.0).to_i64()
-            themed_slider(mut v, "sl_dim", s.cfg.blur.dim_opacity, 0.35, 0.98, 0.05, 165.0, "${pct}%", p) { val => AppMsg.SetDimOpacity(val) }
+    v.col("sec_style_grp", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        section_label(mut v, "sec_style", "Style", p)
+        group_card(mut v, "card_style", p) { mut v =>
+            setting_row(mut v, "r_mode", "Treatment", style_desc, p) { mut v =>
+                let styles: [str; 4] = ["Gaussian", "Steam", "Mosaic", "Soft dim"]
+                themed_segments(mut v, "seg_style", styles, s.config.blur.style.to_index(), 280.0, p) { ix => AppMsg.SetBlurStyle(ix) }
+            }
         }
     }
 
-    section_label(mut v, "sec_motion", "Scroll-Guard & Diagnostics", p)
-    group_card(mut v, "card_motion", p) { mut v =>
-        setting_row(mut v, "r_sg", "Scroll-Guard Anti-Flash", "Briefly holds tracked regions across rapid scroll jumps so explicit frames never flash.", p) { mut v =>
-            themed_switch(mut v, "sw_sg", s.cfg.protection.scroll_guard, p, AppMsg.ToggleScrollGuard)
+    v.col("sec_geom_grp", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        section_label(mut v, "sec_geom", "Contour & strength", p)
+        group_card(mut v, "card_geom", p) { mut v =>
+            setting_row(mut v, "r_rad", "Blur radius", "", p) { mut v =>
+                themed_slider(mut v, "sl_rad", s.config.blur.radius.to_f32(), 6.0, 48.0, 2.0, 160.0, "${s.config.blur.radius} px", p) { val => AppMsg.SetBlurRadius(val) }
+            }
+            card_divider(mut v, "db1", p)
+            setting_row(mut v, "r_fth", "Edge feathering", "", p) { mut v =>
+                themed_slider(mut v, "sl_fth", s.config.blur.feather_px.to_f32(), 0.0, 32.0, 2.0, 160.0, "${s.config.blur.feather_px} px", p) { val => AppMsg.SetFeatherPx(val) }
+            }
+            card_divider(mut v, "db2", p)
+            setting_row(mut v, "r_pad", "Padding", "Expand or tighten around detected regions.", p) { mut v =>
+                let pad_str = if s.config.blur.padding_px >= 0i32 { "+${s.config.blur.padding_px} px" } else { "${s.config.blur.padding_px} px" }
+                themed_slider(mut v, "sl_pad", s.config.blur.padding_px.to_f32(), -8.0, 32.0, 2.0, 160.0, pad_str, p) { val => AppMsg.SetPaddingPx(val) }
+            }
+            if s.config.blur.style == .PixelMosaic {
+                card_divider(mut v, "db3", p)
+                setting_row(mut v, "r_mos", "Mosaic tile size", "", p) { mut v =>
+                    themed_slider(mut v, "sl_mos", s.config.blur.mosaic_block_size.to_f32(), 6.0, 32.0, 2.0, 160.0, "${s.config.blur.mosaic_block_size} px", p) { val => AppMsg.SetMosaicBlock(val) }
+                }
+            }
+            if s.config.blur.style == .SoftDim {
+                card_divider(mut v, "db4", p)
+                setting_row(mut v, "r_dim", "Veil opacity", "", p) { mut v =>
+                    let pct = std.f32.round(s.config.blur.dim_opacity * 100.0).to_i64()
+                    themed_slider(mut v, "sl_dim", s.config.blur.dim_opacity, 0.35, 0.98, 0.05, 160.0, "${pct}%", p) { val => AppMsg.SetDimOpacity(val) }
+                }
+            }
         }
-        card_divider(mut v, "db5", p)
-        setting_row(mut v, "r_dbg", "Show Detection Outlines", "Draw explicit and keep-clear shield outlines for tuning.", p) { mut v =>
-            themed_switch(mut v, "sw_dbg", s.cfg.blur.debug_boxes, p, AppMsg.ToggleDebugBoxes)
+    }
+
+    v.col("sec_scroll_grp", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        section_label(mut v, "sec_motion", "Scrolling", p)
+        group_card(mut v, "card_motion", p) { mut v =>
+            setting_row(mut v, "r_sg", "Prevent flicker while scrolling", "Hold blurs briefly during fast jumps.", p) { mut v =>
+                themed_switch(mut v, "sw_sg", s.config.protection.scroll_guard, p, AppMsg.ToggleScrollGuard)
+            }
+            card_divider(mut v, "db5", p)
+            setting_row(mut v, "r_dbg", "Show detection outlines", "Draw contours for tuning in live and test views.", p) { mut v =>
+                themed_switch(mut v, "sw_dbg", s.config.blur.debug_boxes, p, AppMsg.ToggleDebugBoxes)
+            }
         }
     }
 }
 
 priv fn draw_tab_apps_system(s: UiAppState, p: UiPalette, mut v: ui.View<AppMsg>) {
-    section_label(mut v, "sec_bg", "Background & Menu Bar Behavior", p)
-    group_card(mut v, "card_bg", p) { mut v =>
-        setting_row(mut v, "s_mb", "Keep Running in Menu Bar", "Closing this window puts the UI to sleep at 0% CPU while live protection runs in the menu bar.", p) { mut v =>
-            themed_switch(mut v, "sw_mb", s.cfg.system.menubar_background_mode, p, AppMsg.ToggleMenubarBg)
-        }
-        card_divider(mut v, "dsys1", p)
-        setting_row(mut v, "s_dock", "Show Dock Icon", "Turn off for pure menu-bar mode (re-open anytime from the menu bar icon).", p) { mut v =>
-            themed_switch(mut v, "sw_dock", s.cfg.system.show_dock_icon, p, AppMsg.ToggleShowDock)
-        }
-        card_divider(mut v, "dsys2", p)
-        setting_row(mut v, "s_login", "Launch at Login", "Automatically start Mango in the background when you sign in.", p) { mut v =>
-            themed_switch(mut v, "sw_login", s.cfg.system.launch_at_login, p, AppMsg.ToggleLaunchAtLogin)
-        }
-    }
-
-    section_label(mut v, "sec_perf", "Performance & Apple Neural Engine", p)
-    group_card(mut v, "card_perf", p) { mut v =>
-        setting_row(mut v, "s_cad", "Scroll Tracking Cadence", "Static screens use 0% CPU via SCStream idle skip. Controls live scroll-lock rate (Snappy = 60 Hz).", p) { mut v =>
-            let cads: [str; 3] = ["Eco 20Hz", "Balanced", "Snappy 60Hz"]
-            themed_segments(mut v, "seg_cad", cads, s.cfg.system.cadence.to_index(), 270.0, p) { ix => AppMsg.SetCadence(ix) }
-        }
-        card_divider(mut v, "dsys3", p)
-        setting_row(mut v, "s_comp", "Compute Engine", "Auto ANE runs all 5 static FP16 models 100% on the Apple Neural Engine (~7.5% CPU during 60 Hz scroll).", p) { mut v =>
-            let comps: [str; 3] = ["Auto ANE", "CoreML All", "CPU Only"]
-            themed_segments(mut v, "seg_comp", comps, s.cfg.system.compute_mode.to_index(), 264.0, p) { ix => AppMsg.SetComputeMode(ix) }
-        }
-        card_divider(mut v, "dsys4", p)
-        setting_row(mut v, "s_eng_stat", "Loaded Engine Status", engine_backend_label(s), p) { mut v =>
-            themed_button(mut v, "btn_reld", "Reload", .Secondary, p, AppMsg.ReloadModels)
-        }
-    }
-
-    section_label(mut v, "sec_ign", "Ignored Applications (Never Captured)", p)
-    group_card(mut v, "card_ign", p) { mut v =>
-        setting_row(mut v, "s_ign_hdr", "Excluded Apps (${s.cfg.system.ignored_apps.len()})", "SCStream pauses completely (0% CPU) whenever any app below is focused.", p) { mut v =>
-            v.row("ign_acts", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                themed_button(mut v, "b_ign_cur", "Ignore Current App", .Secondary, p, AppMsg.IgnoreFrontmostApp)
-                themed_button(mut v, "b_ign_rst", "Reset List", .Secondary, p, AppMsg.ResetIgnoredApps)
+    v.col("sec_gen_grp", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        section_label(mut v, "sec_gen", "General", p)
+        group_card(mut v, "card_gen", p) { mut v =>
+            setting_row(mut v, "s_mb", "Keep running in menu bar", "", p) { mut v =>
+                themed_switch(mut v, "sw_mb", s.config.system.menubar_background_mode, p, AppMsg.ToggleMenubarBg)
+            }
+            card_divider(mut v, "dsys1", p)
+            setting_row(mut v, "s_dock", "Show Dock icon", "", p) { mut v =>
+                themed_switch(mut v, "sw_dock", s.config.system.show_dock_icon, p, AppMsg.ToggleShowDock)
+            }
+            card_divider(mut v, "dsys2", p)
+            setting_row(mut v, "s_login", "Launch at login", "", p) { mut v =>
+                themed_switch(mut v, "sw_login", s.config.system.launch_at_login, p, AppMsg.ToggleLaunchAtLogin)
+            }
+            card_divider(mut v, "dsys_upd", p)
+            let upd_sub = if s.upd_state == UPD_CHECKING {
+                "Checking for updates…"
+            } else if s.upd_state == UPD_UP_TO_DATE {
+                "Version 0.3.0 is up to date."
+            } else if s.upd_state == UPD_AVAILABLE {
+                if s.upd_version.is_empty() { "A newer version is available." } else { "Version ${s.upd_version} is ready to download." }
+            } else if s.upd_state == UPD_DOWNLOADING {
+                "Downloading update (${s.upd_progress}%)…"
+            } else if s.upd_state == UPD_VERIFYING {
+                "Verifying signature and checksum…"
+            } else if s.upd_state == UPD_READY_TO_RESTART {
+                "Update installed. Restart Mango to finish."
+            } else if s.upd_state == UPD_ERROR {
+                if s.upd_message.is_empty() { "Couldn't check for updates." } else { s.upd_message.clone() }
+            } else {
+                "Version 0.3.0"
+            }
+            setting_row(mut v, "s_upd", "Updates", upd_sub, p) { mut v =>
+                if s.upd_state == UPD_READY_TO_RESTART {
+                    themed_button(mut v, "b_upd_rst", "Restart to update", .Primary, p, AppMsg.RestartApp)
+                } else if s.upd_state == UPD_AVAILABLE {
+                    themed_button(mut v, "b_upd_inst", "Install update", .Primary, p, AppMsg.InstallUpdate)
+                } else if s.upd_state == UPD_CHECKING || s.upd_state == UPD_DOWNLOADING || s.upd_state == UPD_VERIFYING {
+                    let busy_st = v.style(ui.Style {
+                        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+                        color: .Some(p.muted)
+                    })
+                    v.text("upd_busy", "Working…", busy_st)
+                } else {
+                    themed_button(mut v, "b_upd_chk", "Check for updates", .Secondary, p, AppMsg.CheckForUpdates)
+                }
             }
         }
-        for i in 0..s.cfg.system.ignored_apps.len() {
-            card_divider(mut v, "dign_${i}", p)
-            let app_id = s.cfg.system.ignored_apps[i].clone()
-            let row_st = v.style(ui.Style { pad: ui.Insets.xy(16.0, 9.0) })
-            v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: row_st }) { mut v =>
-                let id_st = v.style(ui.Style {
-                    font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO)
-                    color: .Some(p.text)
-                })
-                v.text("id", app_id, id_st)
-                v.space()
-                themed_button(mut v, "rm", "Remove", .Danger, p, AppMsg.RemoveIgnoredApp(i))
+    }
+
+    v.col("sec_perf_grp", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        section_label(mut v, "sec_perf", "Performance", p)
+        group_card(mut v, "card_perf", p) { mut v =>
+            setting_row(mut v, "s_cad", "Scrolling responsiveness", "", p) { mut v =>
+                let cads: [str; 3] = ["Eco", "Balanced", "Snappy"]
+                themed_segments(mut v, "seg_cad", cads, s.config.system.cadence.to_index(), 220.0, p) { ix => AppMsg.SetCadence(ix) }
+            }
+            card_divider(mut v, "dsys3", p)
+            setting_row(mut v, "s_comp", "Compute engine", "Automatic uses the Neural Engine for lower power use.", p) { mut v =>
+                let comps: [str; 3] = ["Automatic", "CoreML", "CPU"]
+                themed_segments(mut v, "seg_comp", comps, s.config.system.compute_mode.to_index(), 228.0, p) { ix => AppMsg.SetComputeMode(ix) }
+            }
+            card_divider(mut v, "dsys4", p)
+            let models_sub = if s.engine_models_ready { "Ready (${engine_name_short(s)})" } else { "Not loaded" }
+            setting_row(mut v, "s_eng_stat", "Local models", models_sub, p) { mut v =>
+                themed_button(mut v, "btn_reld", "Reload", .Secondary, p, AppMsg.ReloadModels)
+            }
+        }
+    }
+
+    v.col("sec_ign_grp", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        section_label(mut v, "sec_ign", "Ignored apps", p)
+        group_card(mut v, "card_ign", p) { mut v =>
+            setting_row(
+                mut v,
+                "s_ign_hdr",
+                "Excluded apps (${s.config.system.ignored_apps.len()})",
+                "Protection pauses while these apps are in front.",
+                p
+            ) { mut v =>
+                v.row("ign_acts", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    if !s.last_external_app_name.is_empty() {
+                        themed_button(mut v, "b_ign_ext", "Ignore ${short_app_label(s.last_external_app_name)}", .Secondary, p, AppMsg.IgnoreLastExternalApp)
+                    } else {
+                        let note_st = v.style(ui.Style {
+                            font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+                            color: .Some(p.subtle)
+                        })
+                        v.text("ign_hint", "Switch to an app first", note_st)
+                    }
+                    if s.confirm_reset_ignored {
+                        themed_button(mut v, "b_ign_cancel", "Cancel", .Ghost, p, AppMsg.CancelResetIgnored)
+                        themed_button(mut v, "b_ign_confirm", "Confirm reset?", .Danger, p, AppMsg.ConfirmResetIgnored)
+                    } else {
+                        themed_button(mut v, "b_ign_rst", "Reset list", .Secondary, p, AppMsg.RequestResetIgnored)
+                    }
+                }
+            }
+            for i in 0..s.config.system.ignored_apps.len() {
+                card_divider(mut v, "dign_${i}", p)
+                let app_id = s.config.system.ignored_apps[i].clone()
+                let row_st = v.style(ui.Style { pad: ui.Insets.xy(16.0, 9.0) })
+                v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: row_st }) { mut v =>
+                    let id_st = v.style(ui.Style {
+                        font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO)
+                        color: .Some(p.text)
+                    })
+                    v.text("id", app_id, id_st)
+                    v.space()
+                    themed_button(mut v, "rm", "Remove", .Ghost, p, AppMsg.RemoveIgnoredApp(i))
+                }
             }
         }
     }
 }
 
 priv fn draw_tab_appearance(s: UiAppState, p: UiPalette, mut v: ui.View<AppMsg>) {
-    section_label(mut v, "sec_look", "Interface Theme", p)
-    group_card(mut v, "card_look", p) { mut v =>
-        setting_row(mut v, "a_theme", "Color Theme", "Switch between deep Anomaly obsidian and clean daylight slate.", p) { mut v =>
-            let ths: [str; 2] = ["Dark", "Light"]
-            themed_segments(mut v, "seg_theme", ths, s.cfg.appearance.theme.to_index(), 180.0, p) { ix => AppMsg.SetTheme(ix) }
-        }
-        card_divider(mut v, "da1", p)
-        setting_row(mut v, "a_acc", "Accent Color", "Active swatch: ${s.cfg.appearance.accent.name()}", p) { mut v =>
-            accent_swatch_row(mut v, "swatches", s.cfg.appearance.accent, p) { sw => AppMsg.SetAccent(sw) }
-        }
-        card_divider(mut v, "da2", p)
-        setting_row(mut v, "a_mot", "Reduced Motion", "Snap switches and transitions instantly without spring bounce.", p) { mut v =>
-            themed_switch(mut v, "sw_mot", s.cfg.appearance.reduced_motion, p, AppMsg.ToggleReducedMotion)
+    v.col("sec_look_grp", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        section_label(mut v, "sec_look", "Interface", p)
+        group_card(mut v, "card_look", p) { mut v =>
+            setting_row(mut v, "a_theme", "Appearance", "", p) { mut v =>
+                let ths: [str; 2] = ["Dark", "Light"]
+                themed_segments(mut v, "seg_theme", ths, s.config.appearance.theme.to_index(), 164.0, p) { ix => AppMsg.SetTheme(ix) }
+            }
+            card_divider(mut v, "da1", p)
+            setting_row(mut v, "a_acc", "Accent", s.config.appearance.accent.name(), p) { mut v =>
+                accent_swatch_row(mut v, "swatches", s.config.appearance.accent, p) { sw => AppMsg.SetAccent(sw) }
+            }
+            card_divider(mut v, "da2", p)
+            setting_row(mut v, "a_mot", "Reduced motion", "Snap transitions without spring travel.", p) { mut v =>
+                themed_switch(mut v, "sw_mot", s.config.appearance.reduced_motion, p, AppMsg.ToggleReducedMotion)
+            }
         }
     }
 
-    section_label(mut v, "sec_maint", "Configuration", p)
-    group_card(mut v, "card_maint", p) { mut v =>
-        setting_row(mut v, "a_cfg", "Settings File", "Automatically saved on every change to ~/.config/mango/config.json.", p) { mut v =>
-            themed_button(mut v, "b_reset", "Reset All Settings", .Danger, p, AppMsg.ResetAllSettings)
+    v.col("sec_set_grp", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        section_label(mut v, "sec_set", "Settings", p)
+        group_card(mut v, "card_set", p) { mut v =>
+            setting_row(mut v, "a_cfg", "Config file", "Saved locally in ~/.config/mango/config.json.", p) { mut v =>
+                themed_button(mut v, "b_reveal_cfg", "Reveal in Finder", .Secondary, p, AppMsg.RevealConfigInFinder)
+            }
+            card_divider(mut v, "da3", p)
+            setting_row(mut v, "a_reset", "Reset settings", "Restore defaults for every tab.", p) { mut v =>
+                if s.confirm_reset_all {
+                    v.row("rst_conf", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        themed_button(mut v, "b_rst_cancel", "Cancel", .Ghost, p, AppMsg.CancelResetAll)
+                        themed_button(mut v, "b_rst_confirm", "Confirm reset?", .Danger, p, AppMsg.ConfirmResetAll)
+                    }
+                } else {
+                    themed_button(mut v, "b_reset", "Reset settings", .Danger, p, AppMsg.RequestResetAll)
+                }
+            }
         }
     }
 }
@@ -615,97 +915,105 @@ priv fn draw_tab_appearance(s: UiAppState, p: UiPalette, mut v: ui.View<AppMsg>)
 priv fn draw_tab_test_lab(s: UiAppState, p: UiPalette, mut v: ui.View<AppMsg>) {
     group_card(mut v, "lab_bar", p) { mut v =>
         let pad_st = v.style(ui.Style { pad: ui.Insets.xy(14.0, 12.0) })
-        v.col("lab_inner", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: pad_st }) { mut v =>
-            v.row("lab_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                themed_button(mut v, "b_pick", "Open Page…", .Primary, p, AppMsg.LabOpenFile)
-                themed_button(mut v, "b_se", "Soul Eater", .Secondary, p, AppMsg.LabRunSoulEater)
-                themed_button(mut v, "b_bk", "Berserk", .Secondary, p, AppMsg.LabRunBerserk)
+        v.col("lab_inner", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: pad_st }) { mut v =>
+            v.row("lab_btns", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                themed_button(mut v, "b_pick", "Open page…", .Primary, p, AppMsg.LabOpenFile)
+                kbd_chip(mut v, "k_open", "⌘O", p)
+                themed_button(mut v, "b_paste", "Paste", .Secondary, p, AppMsg.LabPasteClipboard)
+                kbd_chip(mut v, "k_paste", "⌘V", p)
                 v.space()
                 if !s.lab_orig_id.is_none() {
-                    themed_button(mut v, "b_rerun", "Re-run", .Secondary, p, AppMsg.LabRerunCurrent)
+                    themed_button(mut v, "b_rerun", "Re-run", .Ghost, p, AppMsg.LabRerunCurrent)
+                    themed_button(mut v, "b_copy", "Copy", .Secondary, p, AppMsg.LabCopyResult)
                     themed_button(mut v, "b_exp", "Export…", .Secondary, p, AppMsg.LabExportResult)
+                    if !s.last_export_path.is_empty() {
+                        themed_button(mut v, "b_rev_exp", "Reveal", .Ghost, p, AppMsg.RevealExportInFinder)
+                    }
                 }
             }
-            let st_txt = v.style(ui.Style {
-                font: ui.Font.sized(11.5, ui.FACE_REGULAR)
-                color: .Some(p.muted)
-            })
-            v.text("lab_st", s.lab_status, st_txt)
+            if !s.lab_status.is_empty() && !s.lab_orig_id.is_none() {
+                let st_txt = v.style(ui.Style {
+                    font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+                    color: .Some(p.muted)
+                })
+                v.text("lab_st", s.lab_status, st_txt)
+            }
         }
     }
 
-    v.row("lab_metrics", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
-        metric_card(mut v, "lm_reg", "Explicit Regions", "${s.lab_regions}", p.accent, p)
-        metric_card(mut v, "lm_sh", "Shields Active", "${s.lab_shields}", p.ok, p)
-        metric_card(mut v, "lm_risk", "Gate Risk", fmt_f32_2(s.lab_gate_risk), p.text, p)
-        metric_card(mut v, "lm_ms", "Pipeline Time", "${s.lab_total_ms} ms", p.text, p)
-    }
+    if s.lab_orig_id.is_none() {
+        group_card(mut v, "lab_empty_card", p) { mut v =>
+            empty_state(
+                mut v,
+                "lab_empty",
+                EmptyStateCopy {
+                    sym: "photo.on.rectangle",
+                    title: "Drop in a manga page to preview",
+                    subtitle: "Open an image file or press ⌘V to paste a screenshot from your clipboard."
+                },
+                p
+            ) { mut v =>
+                themed_button(mut v, "eb_open", "Open page…", .Secondary, p, AppMsg.LabOpenFile)
+                themed_button(mut v, "eb_paste", "Paste", .Ghost, p, AppMsg.LabPasteClipboard)
+            }
+        }
+    } else {
+        v.row("lab_metrics", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+            metric_card(mut v, "lm_reg", "Regions", "${s.lab_regions}", p.text, p)
+            metric_card(mut v, "lm_sh", "Shields", "${s.lab_shields}", p.ok_ink, p)
+            metric_card(mut v, "lm_risk", "Risk", fmt_f32_2(s.lab_gate_risk), p.text, p)
+            metric_card(mut v, "lm_ms", "Time", if s.lab_total_ms > 0u64 { "${s.lab_total_ms} ms" } else { "—" }, p.text, p)
+        }
 
-    group_card(mut v, "lab_preview", p) { mut v =>
-        let pad_st = v.style(ui.Style { pad: ui.Insets.all(16.0) })
-        v.row("pv_row", ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Start, style: pad_st }) { mut v =>
-            v.col("col_orig", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                let cap_st = v.style(ui.Style {
-                    font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD)
-                    color: .Some(p.muted)
-                })
-                v.text("co_lbl", "ORIGINAL PAGE", cap_st)
-                if !s.lab_orig_id.is_none() {
+        group_card(mut v, "lab_preview", p) { mut v =>
+            let pad_st = v.style(ui.Style { pad: ui.Insets.all(16.0) })
+            v.row("pv_row", ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Start, style: pad_st }) { mut v =>
+                v.col("col_orig", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    let cap_st = v.style(ui.Style {
+                        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+                        color: .Some(p.muted)
+                    })
+                    v.text("co_lbl", "Original", cap_st)
                     let img_st = v.style(ui.Style {
                         border_w: 1.0
                         border: .Some(p.border)
-                        radius: 10.0
+                        radius: 8.0
                         corners: .Rounded
                         clip_children: true
                     })
                     v.image_styled("img_orig", ui.Size { w: s.lab_preview_w, h: s.lab_preview_h }, s.lab_orig_id, img_st)
-                } else {
-                    let ph_st = v.style(ui.Style {
-                        bg: .Some(p.sunken)
-                        border_w: 1.0
-                        border: .Some(p.border)
-                        radius: 10.0
-                        corners: .Squircle
-                    })
-                    let ph_txt = v.style(ui.Style {
-                        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
-                        color: .Some(p.subtle)
-                    })
-                    v.row("ph_orig", ui.Box { w: .Fill, h: .Fixed { pt: 220.0 }, align: .Center, justify: .Center, style: ph_st }) { mut v =>
-                        v.text("t", "No image loaded", ph_txt)
-                    }
                 }
-            }
 
-            v.col("col_blur", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                let cap_st = v.style(ui.Style {
-                    font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD)
-                    color: .Some(p.accent)
-                })
-                v.text("cb_lbl", "PROTECTED OUTPUT", cap_st)
-                if !s.lab_blur_id.is_none() {
-                    let img_st = v.style(ui.Style {
-                        border_w: 1.0
-                        border: .Some(p.accent.with_alpha(0.50))
-                        radius: 10.0
-                        corners: .Rounded
-                        clip_children: true
+                v.col("col_blur", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    let cap_st = v.style(ui.Style {
+                        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+                        color: .Some(p.text)
                     })
-                    v.image_styled("img_blur", ui.Size { w: s.lab_preview_w, h: s.lab_preview_h }, s.lab_blur_id, img_st)
-                } else {
-                    let ph_st = v.style(ui.Style {
-                        bg: .Some(p.sunken)
-                        border_w: 1.0
-                        border: .Some(p.border)
-                        radius: 10.0
-                        corners: .Squircle
-                    })
-                    let ph_txt = v.style(ui.Style {
-                        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
-                        color: .Some(p.subtle)
-                    })
-                    v.row("ph_blur", ui.Box { w: .Fill, h: .Fixed { pt: 220.0 }, align: .Center, justify: .Center, style: ph_st }) { mut v =>
-                        v.text("t", "Run a page to preview live blur", ph_txt)
+                    v.text("cb_lbl", "Protected", cap_st)
+                    if !s.lab_blur_id.is_none() {
+                        let img_st = v.style(ui.Style {
+                            border_w: 1.0
+                            border: .Some(p.border_strong)
+                            radius: 8.0
+                            corners: .Rounded
+                            clip_children: true
+                        })
+                        v.image_styled("img_blur", ui.Size { w: s.lab_preview_w, h: s.lab_preview_h }, s.lab_blur_id, img_st)
+                    } else {
+                        let ph_st = v.style(ui.Style {
+                            bg: .Some(p.overlay)
+                            border_w: 1.0
+                            border: .Some(p.border)
+                            radius: 8.0
+                            corners: .Squircle
+                        })
+                        let ph_txt = v.style(ui.Style {
+                            font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+                            color: .Some(p.subtle)
+                        })
+                        v.row("ph_blur", ui.Box { w: .Fill, h: .Fixed { pt: s.lab_preview_h }, align: .Center, justify: .Center, style: ph_st }) { mut v =>
+                            v.text("t", "Processing…", ph_txt)
+                        }
                     }
                 }
             }
@@ -715,28 +1023,53 @@ priv fn draw_tab_test_lab(s: UiAppState, p: UiPalette, mut v: ui.View<AppMsg>) {
 
 pub fn draw_app_main(wid: WinId, s: UiAppState, mut v: ui.View<AppMsg>) {
     let _ = wid
-    let p = ui_palette(s.cfg.appearance.theme, s.cfg.appearance.accent)
+    let p = ui_palette(s.config.appearance.theme, s.config.appearance.accent)
+    let root_st = v.style(ui.Style { bg: .Some(p.sunken) })
+    let now_ns = std.perf.now_ns()
+    let show_toast = !s.toast_text.is_empty() && (s.toast_until_ns == 0u64 || now_ns < s.toast_until_ns)
 
-    v.row("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+    v.row("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        // Keyboard shortcuts: ⌘1–⌘6 tabs, ⌘V paste, ⌘O open, ⌘E export
+        v.key(ui.KeyIn.Char { ch: 49u32 }, ui.Mods { cmd: true }, AppMsg.SelectTab(.LiveShield))
+        v.key(ui.KeyIn.Char { ch: 50u32 }, ui.Mods { cmd: true }, AppMsg.SelectTab(.Detection))
+        v.key(ui.KeyIn.Char { ch: 51u32 }, ui.Mods { cmd: true }, AppMsg.SelectTab(.BlurStyle))
+        v.key(ui.KeyIn.Char { ch: 52u32 }, ui.Mods { cmd: true }, AppMsg.SelectTab(.AppsSystem))
+        v.key(ui.KeyIn.Char { ch: 53u32 }, ui.Mods { cmd: true }, AppMsg.SelectTab(.Appearance))
+        v.key(ui.KeyIn.Char { ch: 54u32 }, ui.Mods { cmd: true }, AppMsg.SelectTab(.TestLab))
+        v.key(ui.KeyIn.Char { ch: 118u32 }, ui.Mods { cmd: true }, AppMsg.LabPasteClipboard)
+        v.key(ui.KeyIn.Char { ch: 111u32 }, ui.Mods { cmd: true }, AppMsg.LabOpenFile)
+        v.key(ui.KeyIn.Char { ch: 101u32 }, ui.Mods { cmd: true }, AppMsg.LabExportResult)
+
         draw_sidebar(s, p, mut v)
 
-        let split_st = v.style(ui.Style { bg: .Some(p.border) })
-        v.rect("split", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: split_st })
-
-        let canvas_st = v.style(ui.Style {
-            bg: .Some(p.base)
-            pad: ui.Insets.xy(28.0, 24.0)
+        // FloatingPanel shell: 8pt outer margin around rounded raised content panel
+        let panel_wrap_st = v.style(ui.Style {
+            pad: ui.Insets.all(8.0)
         })
-        v.scroll("canvas", ui.Box { w: .Fill, h: .Fill, style: canvas_st }) { mut v =>
-            v.col("content", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
-                v.row("hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+        v.col("panel_wrap", ui.Box { w: .Fill, h: .Fill, style: panel_wrap_st }) { mut v =>
+            let panel_st = v.style(ui.Style {
+                bg: .Some(p.base)
+                border_w: 1.0
+                border: .Some(p.border)
+                radius: 10.0
+                corners: .Rounded
+                clip_children: true
+            })
+            v.col("panel", ui.Box { w: .Fill, h: .Fill, style: panel_st }) { mut v =>
+                // Unified 48pt panel header
+                let hdr_st = v.style(ui.Style {
+                    pad: ui.Insets.xy(28.0, 0.0)
+                })
+                v.row("hdr", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, gap: 10.0, style: hdr_st }) { mut v =>
                     let h1_st = v.style(ui.Style {
-                        font: ui.Font.sized(19.0, ui.FACE_SEMIBOLD)
+                        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
                         color: .Some(p.text)
                     })
                     v.text("h1", tab_title(s.tab), h1_st)
                     v.space()
-                    if !s.status_note.is_empty() {
+                    if show_toast {
+                        toast_pill(mut v, "toast", s.toast_text, p, AppMsg.DismissToast)
+                    } else if !s.status_note.is_empty() {
                         let note_st = v.style(ui.Style {
                             font: ui.Font.sized(11.5, ui.FACE_REGULAR)
                             color: .Some(p.muted)
@@ -745,13 +1078,22 @@ pub fn draw_app_main(wid: WinId, s: UiAppState, mut v: ui.View<AppMsg>) {
                     }
                 }
 
-                match s.tab {
-                    .LiveShield => draw_tab_live_shield(s, p, mut v)
-                    .Detection => draw_tab_detection(s, p, mut v)
-                    .BlurStyle => draw_tab_blur_style(s, p, mut v)
-                    .AppsSystem => draw_tab_apps_system(s, p, mut v)
-                    .Appearance => draw_tab_appearance(s, p, mut v)
-                    .TestLab => draw_tab_test_lab(s, p, mut v)
+                // Scrollable canvas with soft top fade
+                let canvas_st = v.style(ui.Style {
+                    pad: ui.Insets.xy(28.0, 20.0)
+                    scroll_fade_top: 20u8
+                })
+                v.scroll("canvas", ui.Box { w: .Fill, h: .Fill, style: canvas_st }) { mut v =>
+                    v.col("content", ui.Box { w: .Fill, h: .Hug, gap: 24.0 }) { mut v =>
+                        match s.tab {
+                            .LiveShield => draw_tab_live_shield(s, p, mut v)
+                            .Detection => draw_tab_detection(s, p, mut v)
+                            .BlurStyle => draw_tab_blur_style(s, p, mut v)
+                            .AppsSystem => draw_tab_apps_system(s, p, mut v)
+                            .Appearance => draw_tab_appearance(s, p, mut v)
+                            .TestLab => draw_tab_test_lab(s, p, mut v)
+                        }
+                    }
                 }
             }
         }

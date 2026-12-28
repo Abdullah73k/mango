@@ -1,19 +1,63 @@
 namespace noramlmanga
 
-/// Resolved Anomaly/Rune color palette for Dark or Light mode + selected accent swatch.
+/// Pure-neutral Anomaly/Hex color palette for Dark or Light mode + restrained accent swatch.
+///
+/// Primary buttons are strictly monochrome (high-contrast neutral ink on neutral fill).
+/// Accent fills ONLY interactive switches, sliders, and focus/selection rings.
+/// Status roles use three distinct materials: `ink` (text/glyphs), `signal` (dots/borders),
+/// and derived washes (`signal @ 8%` callout fill, `signal @ 20%` callout rim).
 pub struct UiPalette {
     pub dark: bool
+
+    // Pure neutral surface ramp
     pub sunken: ui.Color
     pub base: ui.Color
     pub raised: ui.Color
     pub overlay: ui.Color
     pub hover: ui.Color
+    pub pressed: ui.Color
+
+    // Translucent hairline borders & dividers
     pub border: ui.Color
+    pub border_strong: ui.Color
+    pub divider: ui.Color
+
+    // Text & icon ramp
     pub text: ui.Color
     pub muted: ui.Color
     pub subtle: ui.Color
+    pub icon: ui.Color
+    pub icon_muted: ui.Color
+
+    // Monochrome primary button material
+    pub primary_bg: ui.Color
+    pub primary_hover: ui.Color
+    pub primary_pressed: ui.Color
+    pub primary_ink: ui.Color
+
+    // Neutral secondary button material
+    pub secondary_bg: ui.Color
+    pub secondary_hover: ui.Color
+    pub secondary_pressed: ui.Color
+
+    // Segmented control groove & neutral raised pill
+    pub groove: ui.Color
+    pub segment_pill: ui.Color
+    pub segment_rim: ui.Color
+
+    // Restrained accent (switches / sliders / active swatch ring ONLY)
     pub accent: ui.Color
     pub accent_soft: ui.Color
+
+    // Three-material status roles (ink for copy, signal for dots/washes/rims)
+    pub ok_ink: ui.Color
+    pub ok_signal: ui.Color
+    pub warn_ink: ui.Color
+    pub warn_signal: ui.Color
+    pub danger_ink: ui.Color
+    pub danger_signal: ui.Color
+
+    // Backwards-compatible aliases
     pub ok: ui.Color
     pub warn: ui.Color
     pub danger: ui.Color
@@ -23,21 +67,21 @@ pub struct UiPalette {
 pub fn accent_color_for(swatch: AccentSwatch, dark: bool) -> ui.Color {
     let hex: u32 = if dark {
         match swatch {
-            .Mango    => 0xf59e0bu32
-            .BloodRed => 0xe8605bu32
-            .Cobalt   => 0x3b82f6u32
-            .Violet   => 0x9b6bffu32
-            .Rose     => 0xf45b96u32
-            .Emerald  => 0x34c77bu32
+            .Cobalt   => 0x5181c7u32
+            .Mango    => 0xd98a1cu32
+            .BloodRed => 0xcf5954u32
+            .Violet   => 0x8a6cd9u32
+            .Rose     => 0xcf618cu32
+            .Emerald  => 0x43a871u32
         }
     } else {
         match swatch {
-            .Mango    => 0xd97706u32
-            .BloodRed => 0xc52b30u32
-            .Cobalt   => 0x2563ebu32
-            .Violet   => 0x7c3aedu32
-            .Rose     => 0xdb2777u32
-            .Emerald  => 0x16a34au32
+            .Cobalt   => 0x366dbeu32
+            .Mango    => 0xb96b08u32
+            .BloodRed => 0xb4322eu32
+            .Violet   => 0x6d4fc2u32
+            .Rose     => 0xb53f6eu32
+            .Emerald  => 0x1f7a49u32
         }
     }
     ui.Color.from_rgb(hex, 1.0)
@@ -46,48 +90,99 @@ pub fn accent_color_for(swatch: AccentSwatch, dark: bool) -> ui.Color {
 pub fn ui_palette(theme: ThemeMode, swatch: AccentSwatch) -> UiPalette {
     let dark = theme == .Dark
     let accent = accent_color_for(swatch, dark)
-    let on_accent = if dark && swatch == .Mango {
-        ui.Color.from_rgb(0x111317u32, 1.0)
-    } else {
-        ui.Color.from_rgb(0xffffffu32, 1.0)
-    }
     if dark {
+        let ok_ink = ui.Color.from_rgb(0x8de8b8u32, 1.0)
+        let ok_signal = ui.Color.from_rgb(0x46c97fu32, 1.0)
+        let warn_ink = ui.Color.from_rgb(0xfcbe54u32, 1.0)
+        let warn_signal = ui.Color.from_rgb(0xf0b429u32, 1.0)
+        let danger_ink = ui.Color.from_rgb(0xfc9382u32, 1.0)
+        let danger_signal = ui.Color.from_rgb(0xeb5a46u32, 1.0)
+        let primary_ink = ui.Color.from_rgb(0x111111u32, 1.0)
         UiPalette {
             dark: true,
-            sunken: ui.Color.from_rgb(0x080b0fu32, 1.0),
-            base: ui.Color.from_rgb(0x0f1216u32, 1.0),
-            raised: ui.Color.from_rgb(0x15191eu32, 1.0),
-            overlay: ui.Color.from_rgb(0x1d2126u32, 1.0),
-            hover: ui.Color.from_rgb(0x20252cu32, 1.0),
-            border: ui.Color.from_rgb(0x232930u32, 1.0),
-            text: ui.Color.from_rgb(0xdee2e7u32, 1.0),
-            muted: ui.Color.from_rgb(0x9a9fa6u32, 1.0),
-            subtle: ui.Color.from_rgb(0x6c727bu32, 1.0),
-            accent,
-            accent_soft: accent.with_alpha(0.16),
-            ok: ui.Color.from_rgb(0x7ccd8eu32, 1.0),
-            warn: ui.Color.from_rgb(0xe0ae57u32, 1.0),
-            danger: ui.Color.from_rgb(0xfb9890u32, 1.0),
-            on_accent
-        }
-    } else {
-        UiPalette {
-            dark: false,
-            sunken: ui.Color.from_rgb(0xffffffu32, 1.0),
-            base: ui.Color.from_rgb(0xf4f7fbu32, 1.0),
-            raised: ui.Color.from_rgb(0xebeff4u32, 1.0),
-            overlay: ui.Color.from_rgb(0xe2e7edu32, 1.0),
-            hover: ui.Color.from_rgb(0xdbe1e8u32, 1.0),
-            border: ui.Color.from_rgb(0xd4dbe5u32, 1.0),
-            text: ui.Color.from_rgb(0x1e2227u32, 1.0),
-            muted: ui.Color.from_rgb(0x4e5359u32, 1.0),
-            subtle: ui.Color.from_rgb(0x73787fu32, 1.0),
+            sunken: ui.Color.from_rgb(0x080808u32, 1.0),
+            base: ui.Color.from_rgb(0x161616u32, 1.0),
+            raised: ui.Color.from_rgb(0x1b1b1du32, 1.0),
+            overlay: ui.Color.from_rgb(0x242424u32, 1.0),
+            hover: ui.Color.from_rgb(0xffffffu32, 0.06),
+            pressed: ui.Color.from_rgb(0xffffffu32, 0.10),
+            border: ui.Color.from_rgb(0xffffffu32, 0.08),
+            border_strong: ui.Color.from_rgb(0xffffffu32, 0.14),
+            divider: ui.Color.from_rgb(0xffffffu32, 0.06),
+            text: ui.Color.from_rgb(0xfafafau32, 1.0),
+            muted: ui.Color.from_rgb(0xaeaeaeu32, 1.0),
+            subtle: ui.Color.from_rgb(0x808080u32, 1.0),
+            icon: ui.Color.from_rgb(0xdbdbdbu32, 1.0),
+            icon_muted: ui.Color.from_rgb(0x808080u32, 1.0),
+            primary_bg: ui.Color.from_rgb(0xe4e4e7u32, 1.0),
+            primary_hover: ui.Color.from_rgb(0xefefefu32, 1.0),
+            primary_pressed: ui.Color.from_rgb(0xd6d6dau32, 1.0),
+            primary_ink,
+            secondary_bg: ui.Color.from_rgb(0x262628u32, 1.0),
+            secondary_hover: ui.Color.from_rgb(0x2f2f32u32, 1.0),
+            secondary_pressed: ui.Color.from_rgb(0x212123u32, 1.0),
+            groove: ui.Color.from_rgb(0x000000u32, 0.24),
+            segment_pill: ui.Color.from_rgb(0xffffffu32, 0.14),
+            segment_rim: ui.Color.from_rgb(0xffffffu32, 0.14),
             accent,
             accent_soft: accent.with_alpha(0.14),
-            ok: ui.Color.from_rgb(0x206b38u32, 1.0),
-            warn: ui.Color.from_rgb(0x9a6204u32, 1.0),
-            danger: ui.Color.from_rgb(0xb83530u32, 1.0),
-            on_accent
+            ok_ink,
+            ok_signal,
+            warn_ink,
+            warn_signal,
+            danger_ink,
+            danger_signal,
+            ok: ok_ink,
+            warn: warn_ink,
+            danger: danger_ink,
+            on_accent: primary_ink
+        }
+    } else {
+        let ok_ink = ui.Color.from_rgb(0x1d6746u32, 1.0)
+        let ok_signal = ui.Color.from_rgb(0x04a341u32, 1.0)
+        let warn_ink = ui.Color.from_rgb(0x7c4b02u32, 1.0)
+        let warn_signal = ui.Color.from_rgb(0xc27c08u32, 1.0)
+        let danger_ink = ui.Color.from_rgb(0x7f1f29u32, 1.0)
+        let danger_signal = ui.Color.from_rgb(0xd0121cu32, 1.0)
+        let primary_ink = ui.Color.from_rgb(0xffffffu32, 1.0)
+        UiPalette {
+            dark: false,
+            sunken: ui.Color.from_rgb(0xfafafau32, 1.0),
+            base: ui.Color.from_rgb(0xffffffu32, 1.0),
+            raised: ui.Color.from_rgb(0xf7f7f8u32, 1.0),
+            overlay: ui.Color.from_rgb(0xeeeeeeu32, 1.0),
+            hover: ui.Color.from_rgb(0x000000u32, 0.04),
+            pressed: ui.Color.from_rgb(0x000000u32, 0.08),
+            border: ui.Color.from_rgb(0x000000u32, 0.08),
+            border_strong: ui.Color.from_rgb(0x000000u32, 0.14),
+            divider: ui.Color.from_rgb(0x000000u32, 0.06),
+            text: ui.Color.from_rgb(0x161616u32, 1.0),
+            muted: ui.Color.from_rgb(0x5c5c5cu32, 1.0),
+            subtle: ui.Color.from_rgb(0x808080u32, 1.0),
+            icon: ui.Color.from_rgb(0x3a3a3au32, 1.0),
+            icon_muted: ui.Color.from_rgb(0x808080u32, 1.0),
+            primary_bg: ui.Color.from_rgb(0x1a1a1cu32, 1.0),
+            primary_hover: ui.Color.from_rgb(0x2c2c30u32, 1.0),
+            primary_pressed: ui.Color.from_rgb(0x111113u32, 1.0),
+            primary_ink,
+            secondary_bg: ui.Color.from_rgb(0xffffffu32, 1.0),
+            secondary_hover: ui.Color.from_rgb(0xf6f6f7u32, 1.0),
+            secondary_pressed: ui.Color.from_rgb(0xeeeeeeu32, 1.0),
+            groove: ui.Color.from_rgb(0x000000u32, 0.05),
+            segment_pill: ui.Color.from_rgb(0xffffffu32, 1.0),
+            segment_rim: ui.Color.from_rgb(0x000000u32, 0.10),
+            accent,
+            accent_soft: accent.with_alpha(0.12),
+            ok_ink,
+            ok_signal,
+            warn_ink,
+            warn_signal,
+            danger_ink,
+            danger_signal,
+            ok: ok_ink,
+            warn: warn_ink,
+            danger: danger_ink,
+            on_accent: primary_ink
         }
     }
 }

@@ -12,18 +12,19 @@ Package {
         Dep { name: "motion", source: .Blood }
     ]
     ffi: Ffi {
-        symbols: ["ort_shim_*", "shield_*", "mango_engine_*"]
+        symbols: ["ort_shim_*", "shield_*", "mango_engine_*", "mango_updater_*"]
         common: Link {
             c_sources: ["c/ort_shim.c", "c/fast_prep.c", "c/scroll_tracker.c"]
             include_dirs: ["c"]
         }
         macos: Link {
-            c_sources: ["c/shield_macos.m", "c/mango_engine_macos.m"]
+            c_sources: ["c/shield_macos.m", "c/mango_engine_macos.m", "c/updater_macos.m"]
             c_flags: ["-std=c17", "-O2", "-fobjc-arc", "-I/opt/homebrew/include"]
             libs: ["onnxruntime"]
             frameworks: [
                 "AppKit",
                 "CoreGraphics",
+                "CoreML",
                 "ScreenCaptureKit",
                 "CoreMedia",
                 "CoreVideo",
@@ -36,7 +37,7 @@ Package {
             ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"]
         }
         linux: Link {
-            c_sources: ["c/shield_linux.c", "c/mango_engine_linux.c"]
+            c_sources: ["c/shield_linux.c", "c/mango_engine_linux.c", "c/updater_linux.c"]
             c_flags: ["-std=c17", "-O2"]
         }
     }

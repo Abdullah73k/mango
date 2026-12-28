@@ -1,51 +1,101 @@
 namespace noramlmanga
 
-pub fn build_app_shell(s: UiAppState, mut sh: ui.app.Shell<WinId, AppMsg>) {
-    let motion_pref: ui.MotionPref = if s.qa_instant_motion || s.cfg.appearance.reduced_motion {
-        .Instant
-    } else {
-        .Full
-    }
-    let spec = ui.app.WindowSpec {
-        kind: .Standard {
-            initial_size: ui.app.Size.new(860.0, 620.0)
-            min: .Some(ui.app.Size.new(760.0, 520.0))
-            toolbar: .Unified { sidebar_w: 204.0 }
-            close: if s.cfg.system.menubar_background_mode { .Hide } else { .Close }
-            visible: s.window_visible
-        }
-        theme: tokens_theme(s.cfg.appearance.theme)
-        motion: motion_pref
-        screen_share_private: true
-        capacity: 1024u64
-    }
-    sh.window_with(WinId.Main, "Mango", spec)
-    sh.on_close(AppMsg.HideWindow)
-    sh.on_quit(AppMsg.Quit)
+priv const MANGO_VERSION: str = "0.3.0"
+priv const MANGO_UPDATE_REPO: str = "Abdullah73k/noramlmanga"
+priv const TOAST_DURATION_NS: u64 = 3_000_000_000u64
+priv const PERM_STALE_DELAY_NS: u64 = 2_000_000_000u64
+priv const PERM_WATCH_INTERVAL_NS: u64 = 2_000_000_000u64
+priv const CONFIG_DEBOUNCE_NS: u64 = 250_000_000u64
 
-    // Zero-CPU idle wakeup pipe: tray actions & engine state changes wake Runner immediately!
-    if s.wake_fd >= 0i32 {
-        sh.fd(s.wake_fd, AppMsg.TrayWake)
+@derive(std.Json)
+priv struct LiveStatusJson {
+    pub version: u32 = 1u32
+    pub running: bool = true
+    pub app_version: str = MANGO_VERSION
+    pub enabled: bool = true
+    pub paused: bool = false
+    pub screen_permission: str = "off"
+    pub models_ready: bool = false
+    pub stream_running: bool = false
+    pub active_app: str = ""
+    pub active_regions: u64 = 0u64
+    pub frames_scanned: u64 = 0u64
+    pub track_us: u64 = 0u64
+    pub stream_error: str = ""
+}
+
+priv fn perm_state_label(st: i32) -> str {
+    if st == PERM_STATE_ALLOWED {
+        "allowed"
+    } else if st == PERM_STATE_NEEDS_RESTART {
+        "needs_restart"
+    } else {
+        "off"
     }
-    // Only poll lightweight atomic telemetry while the settings window is actually visible.
-    // When closed to the menu bar, UI thread sleeps at 0.0% CPU!
+}
+
+priv fn set_toast(mut s: UiAppState, msg: str) {
+    s.toast_text = msg.clone()
+    s.toast_until_ns = std.perf.now_ns() + TOAST_DURATION_NS
+}
+
+pub fn build_app_shell(s: UiAppState, mut sh: ui.app.Shell<WinId, AppMsg>) {
+    // Release Metal/GPU window completely (~106 MB saved!) whenever tucked in the menu bar.
+    // Runner stays alive via QuitPolicy.Explicit and pumps AppKit at 0.0% CPU in blood_ui_wait.
     if s.window_visible {
-        sh.every("ui_telemetry", std.time.millis(400), AppMsg.Tick)
+        let motion_pref: ui.MotionPref = if s.qa_instant_motion || s.config.appearance.reduced_motion {
+            .Instant
+        } else {
+            .Full
+        }
+        let spec = ui.app.WindowSpec {
+            kind: .Standard {
+                initial_size: ui.app.Size.new(860.0, 620.0)
+                min: .Some(ui.app.Size.new(760.0, 520.0))
+                toolbar: .Unified { sidebar_w: 212.0 }
+                close: if s.config.system.menubar_background_mode { .Hide } else { .Close }
+                visible: true
+            }
+            theme: tokens_theme(s.config.appearance.theme)
+            motion: motion_pref
+            screen_share_private: true
+            capacity: 1536u64
+        }
+        sh.window_with(WinId.Main, "Mango", spec)
+        sh.on_close(AppMsg.HideWindow)
+        sh.on_quit(AppMsg.Quit)
+
+        // Zero-CPU idle wakeup pipe while settings window is open.
+        if s.wake_fd >= 0i32 {
+            sh.fd(s.wake_fd, AppMsg.TrayWake)
+        }
+        // Only run the 400ms telemetry timer when Mango itself is focused (or showing a toast).
+        // When another app like Brave is frontmost, the UI thread sleeps at 0.00% CPU!
+        let mango_focused = s.active_bundle_id.is_empty() || s.active_bundle_id == "com.abdullah.mango"
+        if mango_focused || !s.toast_text.is_empty() {
+            sh.every("ui_telemetry", std.time.millis(400), AppMsg.Tick)
+        }
+    } else {
+        sh.on_quit(AppMsg.Quit)
     }
 }
 
 pub fn update_app_state(mut s: UiAppState, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>) {
     match move msg {
-        .SelectTab(t) => s.tab = t
+        .SelectTab(t) => {
+            s.tab = t
+            s.confirm_reset_all = false
+            s.confirm_reset_ignored = false
+        }
         .ToggleProtection => {
-            s.cfg.protection.enabled = !s.cfg.protection.enabled
+            s.config.protection.enabled = !s.config.protection.enabled
             s.paused_until_ns = 0u64
             s.dirty_config = true
             s.dirty_engine_cfg = true
-            s.status_note = if s.cfg.protection.enabled { "Protection armed" } else { "Protection off" }
+            set_toast(mut s, if s.config.protection.enabled { "Protection on" } else { "Protection off" })
         }
         .ToggleScrollTracking => {
-            s.cfg.protection.scroll_tracking = !s.cfg.protection.scroll_tracking
+            s.config.protection.scroll_tracking = !s.config.protection.scroll_tracking
             s.dirty_config = true
             s.dirty_engine_cfg = true
         }
@@ -53,133 +103,299 @@ pub fn update_app_state(mut s: UiAppState, move msg: AppMsg, mut cmds: ui.Cmds<A
             let now = std.perf.now_ns()
             s.paused_until_ns = now + mins * 60u64 * 1_000_000_000u64
             s.dirty_engine_cfg = true
-            s.status_note = "Paused for ${mins}m"
+            set_toast(mut s, "Paused for ${mins}m")
         }
         .ResumeNow => {
             s.paused_until_ns = 0u64
-            s.cfg.protection.enabled = true
+            s.config.protection.enabled = true
             s.dirty_config = true
             s.dirty_engine_cfg = true
-            s.status_note = "Protection resumed"
+            set_toast(mut s, "Protection resumed")
         }
         .SetDisplayMode(ix) => {
-            s.cfg.protection.display_mode = if ix == 1u64 { 1u32 } else { 0u32 }
+            s.config.protection.display_mode = if ix == 1u64 { 1u32 } else { 0u32 }
             s.dirty_config = true
             s.dirty_engine_cfg = true
         }
         .RequestPermission => {
             s.permission_requested = true
+            s.perm_asked_at_ns = std.perf.now_ns()
             s.pending_request_perm = true
         }
         .OpenPermissionSettings => {
             s.permission_requested = true
+            if s.perm_asked_at_ns == 0u64 {
+                s.perm_asked_at_ns = std.perf.now_ns()
+            }
             s.pending_open_perm_settings = true
         }
         .RecheckPermission => {
             s.pending_recheck_perm = true
         }
+        .RestartApp => {
+            s.pending_restart_app = true
+        }
+        .ResetPermission => {
+            s.perm_stale = false
+            s.perm_asked_at_ns = std.perf.now_ns()
+            s.pending_reset_perm = true
+        }
+        .ToggleDiagnostics => {
+            s.show_diagnostics = !s.show_diagnostics
+        }
 
         // Detection
-        .TogglePartBreasts => { s.cfg.detection.parts.breasts = !s.cfg.detection.parts.breasts; s.dirty_config = true; s.dirty_engine_cfg = true; s.pending_lab_rerun = !s.lab_source_path.is_empty() }
-        .TogglePartSideBoob => { s.cfg.detection.parts.side_boob = !s.cfg.detection.parts.side_boob; s.dirty_config = true; s.dirty_engine_cfg = true; s.pending_lab_rerun = !s.lab_source_path.is_empty() }
-        .TogglePartButtocks => { s.cfg.detection.parts.buttocks = !s.cfg.detection.parts.buttocks; s.dirty_config = true; s.dirty_engine_cfg = true; s.pending_lab_rerun = !s.lab_source_path.is_empty() }
-        .TogglePartCrotch => { s.cfg.detection.parts.crotch = !s.cfg.detection.parts.crotch; s.dirty_config = true; s.dirty_engine_cfg = true; s.pending_lab_rerun = !s.lab_source_path.is_empty() }
-        .SetGateThresh(v) => { s.cfg.detection.gate_thresh = std.f32.clamp(v, 0.10, 0.90); s.dirty_config = true; s.dirty_engine_cfg = true }
-        .SetDetThresh(v) => { s.cfg.detection.det_thresh = std.f32.clamp(v, 0.20, 0.90); s.dirty_config = true; s.dirty_engine_cfg = true }
-        .SetPanelThresh(v) => { s.cfg.detection.panel_det_thresh = std.f32.clamp(v, 0.20, 0.90); s.dirty_config = true; s.dirty_engine_cfg = true }
-        .ToggleProtectBubbles => { s.cfg.detection.shields.protect_bubbles = !s.cfg.detection.shields.protect_bubbles; s.dirty_config = true; s.dirty_engine_cfg = true; s.pending_lab_rerun = !s.lab_source_path.is_empty() }
-        .ToggleProtectText => { s.cfg.detection.shields.protect_text = !s.cfg.detection.shields.protect_text; s.dirty_config = true; s.dirty_engine_cfg = true; s.pending_lab_rerun = !s.lab_source_path.is_empty() }
-        .ToggleProtectFaces => { s.cfg.detection.shields.protect_faces = !s.cfg.detection.shields.protect_faces; s.dirty_config = true; s.dirty_engine_cfg = true; s.pending_lab_rerun = !s.lab_source_path.is_empty() }
-        .ToggleDeepPanelScan => { s.cfg.detection.deep_panel_scan = !s.cfg.detection.deep_panel_scan; s.dirty_config = true; s.dirty_engine_cfg = true; s.pending_lab_rerun = !s.lab_source_path.is_empty() }
-        .ToggleMaleChestVeto => { s.cfg.detection.male_chest_veto = !s.cfg.detection.male_chest_veto; s.dirty_config = true; s.dirty_engine_cfg = true; s.pending_lab_rerun = !s.lab_source_path.is_empty() }
-        .ToggleStrictSeinen => { s.cfg.detection.strict_seinen_fallback = !s.cfg.detection.strict_seinen_fallback; s.dirty_config = true; s.dirty_engine_cfg = true; s.pending_lab_rerun = !s.lab_source_path.is_empty() }
+        .TogglePartBreasts => {
+            s.config.detection.parts.breasts = !s.config.detection.parts.breasts
+            s.dirty_config = true
+            s.dirty_engine_cfg = true
+            s.pending_lab_rerun = !s.lab_source_path.is_empty() || s.lab_orig_img is .Some(_)
+        }
+        .TogglePartSideBoob => {
+            s.config.detection.parts.side_boob = !s.config.detection.parts.side_boob
+            s.dirty_config = true
+            s.dirty_engine_cfg = true
+            s.pending_lab_rerun = !s.lab_source_path.is_empty() || s.lab_orig_img is .Some(_)
+        }
+        .TogglePartButtocks => {
+            s.config.detection.parts.buttocks = !s.config.detection.parts.buttocks
+            s.dirty_config = true
+            s.dirty_engine_cfg = true
+            s.pending_lab_rerun = !s.lab_source_path.is_empty() || s.lab_orig_img is .Some(_)
+        }
+        .TogglePartCrotch => {
+            s.config.detection.parts.crotch = !s.config.detection.parts.crotch
+            s.dirty_config = true
+            s.dirty_engine_cfg = true
+            s.pending_lab_rerun = !s.lab_source_path.is_empty() || s.lab_orig_img is .Some(_)
+        }
+        .SetSensitivityPreset(ix) => {
+            apply_sensitivity_preset(mut s.config.detection, ix)
+            s.dirty_config = true
+            s.dirty_engine_cfg = true
+            s.pending_lab_rerun = !s.lab_source_path.is_empty() || s.lab_orig_img is .Some(_)
+        }
+        .ToggleAdvancedThresholds => {
+            s.show_advanced_thresh = !s.show_advanced_thresh
+        }
+        .SetGateThresh(v) => {
+            s.config.detection.gate_thresh = std.f32.clamp(v, 0.05, 0.90)
+            s.dirty_config = true
+            s.dirty_engine_cfg = true
+            s.pending_lab_rerun = s.lab_orig_img is .Some(_)
+        }
+        .SetDetThresh(v) => {
+            s.config.detection.det_thresh = std.f32.clamp(v, 0.20, 0.90)
+            s.dirty_config = true
+            s.dirty_engine_cfg = true
+            s.pending_lab_rerun = s.lab_orig_img is .Some(_)
+        }
+        .SetPanelThresh(v) => {
+            s.config.detection.panel_det_thresh = std.f32.clamp(v, 0.20, 0.90)
+            s.dirty_config = true
+            s.dirty_engine_cfg = true
+            s.pending_lab_rerun = s.lab_orig_img is .Some(_)
+        }
+        .ToggleProtectBubbles => {
+            s.config.detection.shields.protect_bubbles = !s.config.detection.shields.protect_bubbles
+            s.dirty_config = true
+            s.dirty_engine_cfg = true
+            s.pending_lab_rerun = s.lab_orig_img is .Some(_)
+        }
+        .ToggleProtectText => {
+            s.config.detection.shields.protect_text = !s.config.detection.shields.protect_text
+            s.dirty_config = true
+            s.dirty_engine_cfg = true
+            s.pending_lab_rerun = s.lab_orig_img is .Some(_)
+        }
+        .ToggleProtectFaces => {
+            s.config.detection.shields.protect_faces = !s.config.detection.shields.protect_faces
+            s.dirty_config = true
+            s.dirty_engine_cfg = true
+            s.pending_lab_rerun = s.lab_orig_img is .Some(_)
+        }
+        .ToggleDeepPanelScan => {
+            s.config.detection.deep_panel_scan = !s.config.detection.deep_panel_scan
+            s.dirty_config = true
+            s.dirty_engine_cfg = true
+            s.pending_lab_rerun = s.lab_orig_img is .Some(_)
+        }
+        .ToggleMaleChestVeto => {
+            s.config.detection.male_chest_veto = !s.config.detection.male_chest_veto
+            s.dirty_config = true
+            s.dirty_engine_cfg = true
+            s.pending_lab_rerun = s.lab_orig_img is .Some(_)
+        }
+        .ToggleStrictSeinen => {
+            s.config.detection.strict_seinen_fallback = !s.config.detection.strict_seinen_fallback
+            s.dirty_config = true
+            s.dirty_engine_cfg = true
+            s.pending_lab_rerun = s.lab_orig_img is .Some(_)
+        }
 
         // Blur Style
-        .SetBlurStyle(ix) => { s.cfg.blur.style = BlurStyle.from_index(ix); s.dirty_config = true; s.dirty_engine_cfg = true; s.pending_lab_rerun = !s.lab_source_path.is_empty() }
-        .SetBlurRadius(v) => { s.cfg.blur.radius = std.f32.round(std.f32.clamp(v, 6.0, 48.0)).to_u32(); s.dirty_config = true; s.dirty_engine_cfg = true }
-        .SetFeatherPx(v) => { s.cfg.blur.feather_px = std.f32.round(std.f32.clamp(v, 0.0, 32.0)).to_u32(); s.dirty_config = true; s.dirty_engine_cfg = true }
-        .SetPaddingPx(v) => { s.cfg.blur.padding_px = std.f32.round(std.f32.clamp(v, -8.0, 32.0)).to_i32(); s.dirty_config = true; s.dirty_engine_cfg = true }
-        .SetMosaicBlock(v) => { s.cfg.blur.mosaic_block_size = std.f32.round(std.f32.clamp(v, 6.0, 32.0)).to_u32(); s.dirty_config = true; s.dirty_engine_cfg = true }
-        .SetDimOpacity(v) => { s.cfg.blur.dim_opacity = std.f32.clamp(v, 0.35, 0.98); s.dirty_config = true; s.dirty_engine_cfg = true }
-        .ToggleScrollGuard => { s.cfg.protection.scroll_guard = !s.cfg.protection.scroll_guard; s.dirty_config = true; s.dirty_engine_cfg = true }
-        .ToggleDebugBoxes => { s.cfg.blur.debug_boxes = !s.cfg.blur.debug_boxes; s.dirty_config = true; s.dirty_engine_cfg = true; s.pending_lab_rerun = !s.lab_source_path.is_empty() }
+        .SetBlurStyle(ix) => {
+            s.config.blur.style = BlurStyle.from_index(ix)
+            s.dirty_config = true
+            s.dirty_engine_cfg = true
+            s.pending_lab_rerun = s.lab_orig_img is .Some(_)
+        }
+        .SetBlurRadius(v) => {
+            s.config.blur.radius = std.f32.round(std.f32.clamp(v, 6.0, 48.0)).to_u32()
+            s.dirty_config = true
+            s.dirty_engine_cfg = true
+            s.pending_lab_rerun = s.lab_orig_img is .Some(_)
+        }
+        .SetFeatherPx(v) => {
+            s.config.blur.feather_px = std.f32.round(std.f32.clamp(v, 0.0, 32.0)).to_u32()
+            s.dirty_config = true
+            s.dirty_engine_cfg = true
+            s.pending_lab_rerun = s.lab_orig_img is .Some(_)
+        }
+        .SetPaddingPx(v) => {
+            s.config.blur.padding_px = std.f32.round(std.f32.clamp(v, -8.0, 32.0)).to_i32()
+            s.dirty_config = true
+            s.dirty_engine_cfg = true
+            s.pending_lab_rerun = s.lab_orig_img is .Some(_)
+        }
+        .SetMosaicBlock(v) => {
+            s.config.blur.mosaic_block_size = std.f32.round(std.f32.clamp(v, 6.0, 32.0)).to_u32()
+            s.dirty_config = true
+            s.dirty_engine_cfg = true
+            s.pending_lab_rerun = s.lab_orig_img is .Some(_)
+        }
+        .SetDimOpacity(v) => {
+            s.config.blur.dim_opacity = std.f32.clamp(v, 0.35, 0.98)
+            s.dirty_config = true
+            s.dirty_engine_cfg = true
+            s.pending_lab_rerun = s.lab_orig_img is .Some(_)
+        }
+        .ToggleScrollGuard => {
+            s.config.protection.scroll_guard = !s.config.protection.scroll_guard
+            s.dirty_config = true
+            s.dirty_engine_cfg = true
+        }
+        .ToggleDebugBoxes => {
+            s.config.blur.debug_boxes = !s.config.blur.debug_boxes
+            s.dirty_config = true
+            s.dirty_engine_cfg = true
+            s.pending_lab_rerun = s.lab_orig_img is .Some(_)
+        }
 
         // Apps & System
-        .ToggleMenubarBg => { s.cfg.system.menubar_background_mode = !s.cfg.system.menubar_background_mode; s.dirty_config = true }
+        .ToggleMenubarBg => { s.config.system.menubar_background_mode = !s.config.system.menubar_background_mode; s.dirty_config = true }
         .ToggleShowDock => {
-            s.cfg.system.show_dock_icon = !s.cfg.system.show_dock_icon
+            s.config.system.show_dock_icon = !s.config.system.show_dock_icon
             s.pending_sync_dock = true
             s.dirty_config = true
         }
         .ToggleLaunchAtLogin => {
-            s.cfg.system.launch_at_login = !s.cfg.system.launch_at_login
+            s.config.system.launch_at_login = !s.config.system.launch_at_login
             s.pending_sync_login = true
             s.dirty_config = true
         }
-        .SetCadence(ix) => { s.cfg.system.cadence = ScanCadence.from_index(ix); s.dirty_config = true; s.dirty_engine_cfg = true }
+        .SetCadence(ix) => { s.config.system.cadence = ScanCadence.from_index(ix); s.dirty_config = true; s.dirty_engine_cfg = true }
         .SetComputeMode(ix) => {
-            s.cfg.system.compute_mode = ComputeMode.from_index(ix)
+            s.config.system.compute_mode = ComputeMode.from_index(ix)
             s.pending_reload_models = true
             s.dirty_config = true
-            s.status_note = "Switching compute backend…"
+            set_toast(mut s, "Switching compute engine…")
         }
         .ReloadModels => {
             s.pending_reload_models = true
-            s.status_note = "Reloading models…"
+            set_toast(mut s, "Reloading models…")
+        }
+        .CheckForUpdates => {
+            s.pending_check_updates = true
+        }
+        .InstallUpdate => {
+            s.pending_install_update = true
         }
         .IgnoreFrontmostApp => {
             let target = if !s.active_bundle_id.is_empty() { s.active_bundle_id.clone() } else { s.active_app_name.clone() }
-            if !target.is_empty() && !s.cfg.system.ignored_apps.contains(target) {
-                s.cfg.system.ignored_apps.push(move target)
+            if !target.is_empty() && !s.config.system.ignored_apps.contains(target) {
+                s.config.system.ignored_apps.push(move target)
                 s.dirty_config = true
                 s.dirty_ignored_apps = true
-                s.status_note = "Added to ignored apps"
+                set_toast(mut s, "App ignored")
+            }
+        }
+        .IgnoreLastExternalApp => {
+            let target = if !s.last_external_bundle_id.is_empty() {
+                s.last_external_bundle_id.clone()
+            } else {
+                s.last_external_app_name.clone()
+            }
+            if !target.is_empty() && !s.config.system.ignored_apps.contains(target) {
+                let nm = s.last_external_app_name.clone()
+                s.config.system.ignored_apps.push(move target)
+                s.dirty_config = true
+                s.dirty_ignored_apps = true
+                set_toast(mut s, "Ignored $nm")
             }
         }
         .RemoveIgnoredApp(ix) => {
-            if ix < s.cfg.system.ignored_apps.len() {
+            if ix < s.config.system.ignored_apps.len() {
                 let next: Vec<str> = []
-                for i in 0..s.cfg.system.ignored_apps.len() {
-                    if i != ix { next.push(s.cfg.system.ignored_apps[i].clone()) }
+                for i in 0..s.config.system.ignored_apps.len() {
+                    if i != ix { next.push(s.config.system.ignored_apps[i].clone()) }
                 }
-                s.cfg.system.ignored_apps = move next
+                s.config.system.ignored_apps = move next
                 s.dirty_config = true
                 s.dirty_ignored_apps = true
             }
         }
-        .ResetIgnoredApps => {
-            s.cfg.system.ignored_apps = default_ignored_apps()
+        .RequestResetIgnored => s.confirm_reset_ignored = true
+        .CancelResetIgnored => s.confirm_reset_ignored = false
+        .ConfirmResetIgnored | .ResetIgnoredApps => {
+            s.confirm_reset_ignored = false
+            s.config.system.ignored_apps = default_ignored_apps()
             s.dirty_config = true
             s.dirty_ignored_apps = true
+            set_toast(mut s, "Ignored apps reset")
         }
 
         // Appearance
-        .SetTheme(ix) => { s.cfg.appearance.theme = ThemeMode.from_index(ix); s.dirty_config = true }
-        .SetAccent(sw) => { s.cfg.appearance.accent = sw; s.dirty_config = true }
-        .ToggleReducedMotion => { s.cfg.appearance.reduced_motion = !s.cfg.appearance.reduced_motion; s.dirty_config = true }
-        .ResetAllSettings => {
-            s.cfg = default_app_config()
+        .SetTheme(ix) => { s.config.appearance.theme = ThemeMode.from_index(ix); s.dirty_config = true }
+        .SetAccent(sw) => { s.config.appearance.accent = sw; s.dirty_config = true }
+        .ToggleReducedMotion => { s.config.appearance.reduced_motion = !s.config.appearance.reduced_motion; s.dirty_config = true }
+        .RevealConfigInFinder => s.pending_reveal_config = true
+        .RequestResetAll => s.confirm_reset_all = true
+        .CancelResetAll => s.confirm_reset_all = false
+        .ConfirmResetAll | .ResetAllSettings => {
+            s.confirm_reset_all = false
+            s.config = default_app_config()
             s.dirty_config = true
             s.dirty_engine_cfg = true
             s.dirty_ignored_apps = true
             s.pending_sync_dock = true
             s.pending_sync_login = true
             s.pending_reload_models = true
-            s.status_note = "Defaults restored"
+            set_toast(mut s, "Defaults restored")
         }
 
         // Test Lab
-        .LabOpenFile => s.pending_lab_pick = true
-        .LabRunSoulEater => s.pending_lab_sample = 1u8
-        .LabRunBerserk => s.pending_lab_sample = 2u8
+        .LabOpenFile => { s.tab = .TestLab; s.pending_lab_pick = true }
+        .LabPasteClipboard => { s.tab = .TestLab; s.pending_lab_paste = true }
+        .LabCopyResult => s.pending_lab_copy = true
         .LabRerunCurrent => s.pending_lab_rerun = true
         .LabExportResult => s.pending_lab_export = true
+        .RevealExportInFinder => s.pending_reveal_export = true
 
         // Lifecycle
+        .DismissToast => {
+            s.toast_text = ""
+            s.toast_until_ns = 0u64
+        }
         .TrayWake => ()
-        .Tick => ()
+        .Tick => {
+            if !s.toast_text.is_empty() && s.toast_until_ns > 0u64 && std.perf.now_ns() >= s.toast_until_ns {
+                s.toast_text = ""
+                s.toast_until_ns = 0u64
+            }
+        }
         .HideWindow => {
-            if s.cfg.system.menubar_background_mode {
+            if s.config.system.menubar_background_mode {
                 s.window_visible = false
             } else {
                 cmds.quit()
@@ -190,7 +406,7 @@ pub fn update_app_state(mut s: UiAppState, move msg: AppMsg, mut cmds: ui.Cmds<A
 }
 
 priv fn compute_preview_size(img_w: u32, img_h: u32) -> (f32, f32) {
-    let max_w: f32 = 264.0
+    let max_w: f32 = 250.0
     let max_h: f32 = 340.0
     if img_w == 0u32 || img_h == 0u32 {
         return (max_w, max_h)
@@ -220,37 +436,23 @@ priv fn upload_or_replace_tex(
 
 priv fn ensure_lab_models(mut s: UiAppState) needs { OrtSys, std.sys.Env, std.sys.Fs } {
     if s.lab_models.is_loaded() { return }
-    let dir = resolve_active_models_dir(s.cfg)
-    let loaded = load_ort_models_ex(dir, s.cfg.system.ort_threads.to_i32(), s.cfg.system.compute_mode.to_ort_mode()) catch {
+    let dir = resolve_active_models_dir(s.config)
+    let loaded = load_ort_models_ex(dir, s.config.system.ort_threads.to_i32(), s.config.system.compute_mode.to_ort_mode()) catch {
         e => {
-            s.lab_status = "Could not load Test Lab models from $dir ($e)"
+            s.lab_status = "Could not load detection models ($e)."
             return
         }
     }
     s.lab_models = loaded
 }
 
-priv fn run_lab_on_path(
+priv fn run_lab_on_image(
     mut r: ui.app.Runner<WinId, AppMsg>,
     mut s: UiAppState,
-    path: str
+    decoded: image.Image,
+    decode_ms: u64,
+    source_label: str
 ) needs { OrtSys, ui.WindowHost, std.sys.Env, std.sys.Fs } {
-    let raw = std.sys.Fs.read(path) catch {
-        e => {
-            s.lab_status = "Could not open $path ($e)"
-            return
-        }
-    }
-    let t_dec0 = std.perf.now_ns()
-    let decoded = image.decode(raw.view_of(), image.Caps.default()) catch {
-        e => {
-            s.lab_status = "Unsupported image format ($e)"
-            return
-        }
-    }
-    let decode_ms = (std.perf.now_ns() - t_dec0) / 1_000_000u64
-
-    s.lab_source_path = path.clone()
     let (pw, ph) = compute_preview_size(decoded.w, decoded.h)
     s.lab_preview_w = pw
     s.lab_preview_h = ph
@@ -259,15 +461,15 @@ priv fn run_lab_on_path(
     ensure_lab_models(mut s)
     if !s.lab_models.is_loaded() {
         s.lab_blur_id = upload_or_replace_tex(mut r, s.lab_blur_id, decoded)
-        s.lab_orig_img = .Some(move decoded)
+        s.lab_orig_img = .Some(decoded.clone())
         s.lab_blur_img = .None
         return
     }
 
-    let cfg = s.cfg.to_blur_config(false)
+    let cfg = s.config.to_blur_config(false)
     let res = process_page_image(s.lab_models, decoded, cfg, decode_ms) catch {
         e => {
-            s.lab_status = "Pipeline error: $e"
+            s.lab_status = "Preview failed: $e"
             return
         }
     }
@@ -282,18 +484,52 @@ priv fn run_lab_on_path(
         .None => decoded.clone()
     }
     s.lab_blur_id = upload_or_replace_tex(mut r, s.lab_blur_id, out_img)
-    s.lab_orig_img = .Some(move decoded)
+    s.lab_orig_img = .Some(decoded.clone())
     s.lab_blur_img = .Some(move out_img)
     s.lab_status = if rep.blurred {
-        "Blurred ${rep.explicit_count} regions, shielded ${s.lab_shields} bubbles/text/faces (${s.lab_total_ms} ms ANE)."
+        "${source_label}: blurred ${rep.explicit_count} regions, kept ${s.lab_shields} bubbles/faces clear (${s.lab_total_ms} ms)."
     } else if rep.vetoed_count > 0u64 {
-        "Male-chest veto prevented ${rep.vetoed_count} false blur(s) (${s.lab_total_ms} ms ANE)."
+        "${source_label}: skipped ${rep.vetoed_count} male chest region(s) (${s.lab_total_ms} ms)."
     } else {
-        "Page clean (gate risk ${fmt_f32_2(rep.gate_risk)}, 0 explicit regions, ${s.lab_total_ms} ms ANE)."
+        "${source_label}: clean page (${s.lab_total_ms} ms)."
     }
 }
 
-priv fn load_brand_logo_image() -> Option<image.Image> needs { std.sys.Env, std.sys.Fs } {
+priv fn run_lab_on_path(
+    mut r: ui.app.Runner<WinId, AppMsg>,
+    mut s: UiAppState,
+    path: str
+) needs { OrtSys, ui.WindowHost, std.sys.Env, std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) catch {
+        e => {
+            s.lab_status = "Could not open image ($e)."
+            return
+        }
+    }
+    let t_dec0 = std.perf.now_ns()
+    let decoded = image.decode(raw.view_of(), image.Caps.default()) catch {
+        e => {
+            s.lab_status = "Unsupported image format ($e)."
+            return
+        }
+    }
+    let decode_ms = (std.perf.now_ns() - t_dec0) / 1_000_000u64
+    s.lab_source_path = path.clone()
+    s.last_export_path = ""
+    run_lab_on_image(mut r, mut s, decoded, decode_ms, "Page")
+}
+
+priv fn load_brand_logo_image() -> Option<image.Image> needs { ShieldSys, std.sys.Env, std.sys.Fs } {
+    let bundled = shield_resolve_resource_path("icons/logo_128.png")
+    if !bundled.is_empty() {
+        let raw = std.sys.Fs.read(bundled) catch { std.sys.IoError { .. } => [] }
+        if raw.len() > 0u64 {
+            let dec = try image.decode(raw.view_of(), image.Caps.default())
+            if dec is .Ok(img) {
+                return .Some(move img)
+            }
+        }
+    }
     let home = std.sys.Env.var("HOME") ?? ""
     let candidates: [str; 4] = [
         std.path.join(home, "Applications/Mango.app/Contents/Resources/icons/logo_128.png"),
@@ -314,19 +550,77 @@ priv fn load_brand_logo_image() -> Option<image.Image> needs { std.sys.Env, std.
     .None
 }
 
-priv fn resolve_sample_path(which: u8) -> str needs { std.sys.Env, std.sys.Fs } {
+priv fn load_brand_logo_fallback() -> Option<image.Image> needs { std.sys.Env, std.sys.Fs } {
     let home = std.sys.Env.var("HOME") ?? ""
-    if which == 1u8 {
-        let p = std.path.join(home, "Desktop/Soul Eater Offline/soul_eater_images/chapter-5/032.webp")
-        if (std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }) { return p }
-    } else if which == 2u8 {
-        let p1 = "/Users/abdullah/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/2b30f4e8-d77e-4aa8-9ba3-dcf7cf5bea25/scratch/berserk_a0/pages/052.jpg"
-        if (std.sys.Fs.exists(p1) catch { std.sys.IoError { .. } => false }) { return p1 }
+    let candidates: [str; 4] = [
+        "assets/logo_128.png",
+        std.path.join(home, "Applications/Mango.app/Contents/Resources/icons/logo_128.png"),
+        "/Applications/Mango.app/Contents/Resources/icons/logo_128.png",
+        std.path.join(home, ".cache/mango/icons/logo_128.png")
+    ]
+    for i in 0..4u64 {
+        let p = candidates[i]
+        let ok = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+        if !ok { continue }
+        let raw = std.sys.Fs.read(p) catch { std.sys.IoError { .. } => continue }
+        let dec = try image.decode(raw.view_of(), image.Caps.default())
+        if dec is .Ok(img) {
+            return .Some(move img)
+        }
     }
-    ""
+    .None
 }
 
-priv fn refresh_telemetry_and_tray(mut s: UiAppState, mut last_tray_active: i32, mut last_tray_paused: i32, mut last_tray_regs: u64) needs { MangoEngineSys, ShieldSys } {
+priv fn apply_permission_probe(mut s: UiAppState, now_ns: u64, from_focus_return: bool) needs { ShieldSys } {
+    let st = ShieldSys.probe_screen_permission()
+    let prev = s.perm_state
+    s.perm_state = st
+    s.screen_permission = st == PERM_STATE_ALLOWED
+    if st == PERM_STATE_ALLOWED {
+        s.perm_stale = false
+        s.perm_asked_at_ns = 0u64
+        if prev != PERM_STATE_ALLOWED {
+            s.dirty_engine_cfg = true
+            set_toast(mut s, "Screen recording allowed")
+        }
+    } else if st == PERM_STATE_NEEDS_RESTART {
+        s.perm_stale = false
+        if prev != PERM_STATE_NEEDS_RESTART {
+            set_toast(mut s, "Restart Mango to activate")
+        }
+    } else if s.perm_asked_at_ns > 0u64 {
+        let elapsed = if now_ns > s.perm_asked_at_ns { now_ns - s.perm_asked_at_ns } else { 0u64 }
+        if (from_focus_return && elapsed >= PERM_STALE_DELAY_NS) || elapsed >= PERM_STALE_DELAY_NS * 3u64 {
+            s.perm_stale = true
+        }
+    }
+}
+
+priv fn publish_live_status(s: UiAppState, paused: bool) needs { ShieldSys } {
+    let snap = LiveStatusJson {
+        version: 1u32,
+        running: true,
+        app_version: MANGO_VERSION,
+        enabled: s.config.protection.enabled,
+        paused,
+        screen_permission: perm_state_label(s.perm_state),
+        models_ready: s.engine_models_ready,
+        stream_running: s.engine_stream_running,
+        active_app: s.active_app_name.clone(),
+        active_regions: s.active_overlay_regions,
+        frames_scanned: s.frames_scanned,
+        track_us: s.track_latency_us,
+        stream_error: s.stream_error.clone()
+    }
+    shield_ipc_publish_status(std.json.encode<LiveStatusJson>(snap))
+}
+
+priv fn refresh_telemetry_and_tray(
+    mut s: UiAppState,
+    mut last_tray_active: i32,
+    mut last_tray_paused: i32,
+    mut last_tray_regs: u64
+) needs { MangoEngineSys, ShieldSys, UpdaterSys } {
     let now_ns = std.perf.now_ns()
     if s.paused_until_ns > 0u64 && now_ns >= s.paused_until_ns {
         s.paused_until_ns = 0u64
@@ -348,28 +642,58 @@ priv fn refresh_telemetry_and_tray(mut s: UiAppState, mut last_tray_active: i32,
     s.active_app_name = move aname
     s.active_bundle_id = move abundle
 
+    let (ext_name, ext_bundle) = mango_read_last_external_app()
+    if !ext_name.is_empty() {
+        s.last_external_app_name = move ext_name
+        s.last_external_bundle_id = move ext_bundle
+    }
+
+    let (err_code, err_msg) = mango_read_last_error()
+    s.stream_error = if err_code != 0i32 && !err_msg.is_empty() { move err_msg } else { "" }
+
+    let upd = mango_poll_updater()
+    s.upd_state = upd.state
+    s.upd_progress = upd.progress
+    s.upd_version = move upd.version
+    s.upd_message = move upd.message
+
     let paused = is_shield_paused(s, now_ns)
-    let active_i: i32 = if s.cfg.protection.enabled && !paused && s.screen_permission && s.engine_models_ready { 1i32 } else { 0i32 }
+    let active_i: i32 = if s.config.protection.enabled && !paused && s.perm_state == PERM_STATE_ALLOWED && s.engine_models_ready && s.engine_stream_running {
+        1i32
+    } else {
+        0i32
+    }
     let paused_i: i32 = if paused { 1i32 } else { 0i32 }
-    // Dirty-checked tray update: zero AppKit NSImage/NSString churn when state hasn't changed!
     if active_i != last_tray_active || paused_i != last_tray_paused || s.regions_blurred != last_tray_regs {
         last_tray_active = active_i
         last_tray_paused = paused_i
         last_tray_regs = s.regions_blurred
         ShieldSys.tray_set_state(active_i, paused_i, s.regions_blurred)
     }
+
+    publish_live_status(s, paused)
 }
 
 /// Launch the native cross-platform Blood desktop application (`Mango.app`).
-/// UI thread stays at 0.0% CPU when closed to the menu bar; all SCStream capture,
-/// 0.23 ms vDSP scroll-delta tracking, CABackdropLayer 120 Hz GPU blur, and 100%-ANE
-/// inference run completely off the main thread on background GCD queues!
-pub fn run_desktop_app() -> u8 needs { OrtSys, ShieldSys, MangoEngineSys, ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+pub fn run_desktop_app() -> u8 needs { OrtSys, ShieldSys, MangoEngineSys, UpdaterSys, ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    // Single-instance guard: if Mango is already running, focus it and exit 0.
+    let lock_rc = ShieldSys.acquire_instance_lock()
+    if lock_rc == 1i32 {
+        return 0u8
+    }
+    defer ShieldSys.release_instance_lock()
+
+    // Clean up any `.Mango.app.previous` bundle left behind by a completed self-update.
+    UpdaterSys.cleanup_previous()
+
     let cfg = load_app_config()
     let login_now = ShieldSys.get_launch_at_login() == 1i32
     cfg.system.launch_at_login = login_now
-    let has_perm = ShieldSys.has_screen_permission() == 1i32
+    if !cfg.protection.auto_protect_on_launch {
+        cfg.protection.enabled = false
+    }
 
+    let initial_perm = ShieldSys.probe_screen_permission()
     let models_dir = resolve_active_models_dir(cfg)
     let start_rc = mango_start_engine(models_dir, cfg.system.compute_mode.to_ort_mode(), cfg.system.ort_threads.to_i32())
     defer MangoEngineSys.stop()
@@ -379,12 +703,13 @@ pub fn run_desktop_app() -> u8 needs { OrtSys, ShieldSys, MangoEngineSys, ui.Win
     mango_push_engine_config(cfg, false)
 
     let s = UiAppState {
-        cfg: move cfg,
+        config: move cfg,
         lab_models: OrtModels.empty(),
         wake_fd,
         engine_models_ready: start_rc == 0i32,
-        model_error: if start_rc == 0i32 { "" } else { "Failed loading ONNX models from $models_dir" },
-        screen_permission: has_perm
+        model_error: if start_rc == 0i32 { "" } else { "Detection models were not found in $models_dir." },
+        perm_state: initial_perm,
+        screen_permission: initial_perm == PERM_STATE_ALLOWED
     }
     defer close_ort_models(s.lab_models)
 
@@ -392,45 +717,75 @@ pub fn run_desktop_app() -> u8 needs { OrtSys, ShieldSys, MangoEngineSys, ui.Win
     defer ShieldSys.tray_shutdown()
     defer ShieldSys.overlay_shutdown()
 
+    let _ = ShieldSys.ipc_start()
+    defer ShieldSys.ipc_stop()
+
     let r = ui.app.Runner.open<WinId, AppMsg>()
     defer r.close()
     r.set_quit_policy(.Explicit)
-    // Sleep cleanly up to 60s when idle; wake immediately on pipe FD or UI input!
     r.set_idle_wait_ms(60_000u64)
 
     let dock_synced_once = false
     let app_hooks_installed = false
     let logo_uploaded = false
+    let prev_window_visible = true
     let last_tray_active: i32 = -1i32
     let last_tray_paused: i32 = -1i32
     let last_tray_regs: u64 = 999999999u64
+    let last_perm_probe_ns: u64 = std.perf.now_ns()
+    let config_dirty_since_ns: u64 = 0u64
     refresh_telemetry_and_tray(mut s, mut last_tray_active, mut last_tray_paused, mut last_tray_regs)
 
     while r.next(mut s, build_app_shell, draw_app_main, update_app_state) {
+        let now_ns = std.perf.now_ns()
+
+        // Release window-bound GPU textures & offline Test Lab models whenever hidden to menu bar!
+        if !s.window_visible && prev_window_visible {
+            prev_window_visible = false
+            logo_uploaded = false
+            s.logo_id = ui.ImageId.none()
+            s.lab_orig_id = ui.ImageId.none()
+            s.lab_blur_id = ui.ImageId.none()
+            if s.lab_models.is_loaded() {
+                close_ort_models(s.lab_models)
+                s.lab_models = OrtModels.empty()
+            }
+        } else if s.window_visible && !prev_window_visible {
+            prev_window_visible = true
+            logo_uploaded = false
+            if s.lab_orig_img is .Some(_) {
+                s.pending_lab_rerun = true
+            }
+        }
+
         if !app_hooks_installed {
             if ShieldSys.install_app_hooks() == 0i32 {
                 app_hooks_installed = true
             }
         }
-        if !logo_uploaded {
-            logo_uploaded = true
+        if s.window_visible && !logo_uploaded {
             if load_brand_logo_image() is .Some(logo_img) {
-                s.logo_id = upload_or_replace_tex(mut r, s.logo_id, logo_img)
-                r.invalidate(WinId.Main)
+                let uploaded = upload_or_replace_tex(mut r, s.logo_id, logo_img)
+                if !uploaded.is_none() {
+                    s.logo_id = uploaded
+                    logo_uploaded = true
+                    r.invalidate(WinId.Main)
+                }
+            } else {
+                logo_uploaded = true
             }
         }
         if !dock_synced_once {
             dock_synced_once = true
-            if !s.cfg.system.show_dock_icon {
+            if !s.config.system.show_dock_icon {
                 let _ = r.with_window(WinId.Main) { mut sh => let _ = sh.set_dock_icon_visible(false) }
-                let _ = ShieldSys.set_dock_visible(0i32)
             }
         }
 
-        // Always drain wakeup pipe so `sh.fd` never busy-spins
+        // Always drain wakeup pipe so `sh.fd` never busy-spins.
         MangoEngineSys.drain_wake()
 
-        // Drain menu bar tray actions
+        // Drain menu bar tray, reopen, focus, and local IPC actions.
         loop {
             let act = ShieldSys.tray_poll_action()
             if act == TRAY_ACTION_NONE { break }
@@ -438,27 +793,55 @@ pub fn run_desktop_app() -> u8 needs { OrtSys, ShieldSys, MangoEngineSys, ui.Win
                 s.window_visible = true
                 ShieldSys.activate_app()
                 r.invalidate(WinId.Main)
+            } else if act == TRAY_ACTION_HIDE_WINDOW {
+                if s.config.system.menubar_background_mode {
+                    s.window_visible = false
+                }
             } else if act == TRAY_ACTION_TOGGLE_PROTECTION {
-                s.cfg.protection.enabled = !s.cfg.protection.enabled
+                s.config.protection.enabled = !s.config.protection.enabled
                 s.paused_until_ns = 0u64
                 s.dirty_config = true
                 s.dirty_engine_cfg = true
                 r.invalidate(WinId.Main)
             } else if act == TRAY_ACTION_PAUSE_5M {
-                s.paused_until_ns = std.perf.now_ns() + 300u64 * 1_000_000_000u64
+                s.paused_until_ns = now_ns + 300u64 * 1_000_000_000u64
                 s.dirty_engine_cfg = true
                 r.invalidate(WinId.Main)
+            } else if act == TRAY_ACTION_RESUME {
+                s.paused_until_ns = 0u64
+                s.config.protection.enabled = true
+                s.dirty_config = true
+                s.dirty_engine_cfg = true
+                r.invalidate(WinId.Main)
+            } else if act == TRAY_ACTION_APP_ACTIVATED {
+                // Re-probe Screen Recording immediately when user returns from System Settings!
+                if s.perm_state != PERM_STATE_ALLOWED {
+                    apply_permission_probe(mut s, now_ns, true)
+                    last_perm_probe_ns = now_ns
+                    r.invalidate(WinId.Main)
+                }
             } else if act == TRAY_ACTION_QUIT {
                 r.request_quit()
             }
         }
 
+        // While settings window is open and Screen Recording isn't active yet, watch live TCC every 2s.
+        if s.window_visible && s.perm_state != PERM_STATE_ALLOWED && now_ns >= last_perm_probe_ns + PERM_WATCH_INTERVAL_NS {
+            last_perm_probe_ns = now_ns
+            let prev_st = s.perm_state
+            let prev_stale = s.perm_stale
+            apply_permission_probe(mut s, now_ns, false)
+            if s.perm_state != prev_st || s.perm_stale != prev_stale {
+                r.invalidate(WinId.Main)
+            }
+        }
+
         if s.pending_request_perm {
             s.pending_request_perm = false
-            let granted = ShieldSys.request_screen_permission() == 1i32
-            s.screen_permission = granted
-            s.dirty_engine_cfg = true
-            if !granted {
+            let _ = ShieldSys.request_screen_permission()
+            apply_permission_probe(mut s, now_ns, false)
+            last_perm_probe_ns = now_ns
+            if s.perm_state == PERM_STATE_OFF {
                 let _ = ShieldSys.open_screen_settings()
             }
             r.invalidate(WinId.Main)
@@ -469,49 +852,104 @@ pub fn run_desktop_app() -> u8 needs { OrtSys, ShieldSys, MangoEngineSys, ui.Win
         }
         if s.pending_recheck_perm {
             s.pending_recheck_perm = false
-            s.screen_permission = ShieldSys.has_screen_permission() == 1i32
-            s.dirty_engine_cfg = true
-            s.status_note = if s.screen_permission { "Screen access granted" } else { "Still waiting — relaunch after enabling" }
+            apply_permission_probe(mut s, now_ns, true)
+            last_perm_probe_ns = now_ns
+            if s.perm_state == PERM_STATE_OFF {
+                set_toast(mut s, "Still off in System Settings")
+            }
             r.invalidate(WinId.Main)
+        }
+        if s.pending_reset_perm {
+            s.pending_reset_perm = false
+            let _ = ShieldSys.reset_screen_permission()
+            set_toast(mut s, "Permission reset — allow Mango in Settings")
+            r.invalidate(WinId.Main)
+        }
+        if s.pending_restart_app {
+            s.pending_restart_app = false
+            if s.dirty_config {
+                s.dirty_config = false
+                save_app_config(s.config) catch {
+                    e => std.sys.Stdio.eprintln("mango: save before restart failed: $e")
+                }
+            }
+            if ShieldSys.relaunch_app() == 0i32 {
+                r.request_quit()
+            } else {
+                set_toast(mut s, "Quit and reopen Mango.app to restart")
+                r.invalidate(WinId.Main)
+            }
         }
         if s.pending_sync_dock {
             s.pending_sync_dock = false
-            let vis = s.cfg.system.show_dock_icon
+            let vis = s.config.system.show_dock_icon
             let _ = r.with_window(WinId.Main) { mut sh => let _ = sh.set_dock_icon_visible(vis) }
-            let _ = ShieldSys.set_dock_visible(if vis { 1i32 } else { 0i32 })
         }
         if s.pending_sync_login {
             s.pending_sync_login = false
-            let en = if s.cfg.system.launch_at_login { 1i32 } else { 0i32 }
+            let en = if s.config.system.launch_at_login { 1i32 } else { 0i32 }
             let _ = ShieldSys.set_launch_at_login(en, .None)
         }
         if s.pending_reload_models {
             s.pending_reload_models = false
-            let mdir = resolve_active_models_dir(s.cfg)
-            let rc = mango_reload_engine_models(mdir, s.cfg.system.compute_mode.to_ort_mode(), s.cfg.system.ort_threads.to_i32())
+            let mdir = resolve_active_models_dir(s.config)
+            let rc = mango_reload_engine_models(mdir, s.config.system.compute_mode.to_ort_mode(), s.config.system.ort_threads.to_i32())
             s.engine_models_ready = rc == 0i32
-            s.model_error = if rc == 0i32 { "" } else { "Failed loading ONNX models from $mdir" }
+            s.model_error = if rc == 0i32 { "" } else { "Detection models were not found in $mdir." }
             if s.lab_models.is_loaded() {
                 close_ort_models(s.lab_models)
                 s.lab_models = OrtModels.empty()
             }
             s.dirty_engine_cfg = true
+            set_toast(mut s, if rc == 0i32 { "Models ready" } else { "Models failed to load" })
+            r.invalidate(WinId.Main)
+        }
+        if s.pending_check_updates {
+            s.pending_check_updates = false
+            let repo = std.sys.Env.var("MANGO_UPDATE_REPO") ?? MANGO_UPDATE_REPO
+            mango_updater_start_check(MANGO_VERSION, repo)
+            r.invalidate(WinId.Main)
+        }
+        if s.pending_install_update {
+            s.pending_install_update = false
+            UpdaterSys.download_and_install()
             r.invalidate(WinId.Main)
         }
         if s.dirty_ignored_apps {
             s.dirty_ignored_apps = false
-            mango_push_ignored_apps(s.cfg.system.ignored_apps)
+            mango_push_ignored_apps(s.config.system.ignored_apps)
         }
         if s.dirty_engine_cfg {
             s.dirty_engine_cfg = false
-            let paused_now = is_shield_paused(s, std.perf.now_ns())
-            mango_push_engine_config(s.cfg, paused_now)
+            let paused_now = is_shield_paused(s, now_ns)
+            mango_push_engine_config(s.config, paused_now)
+        }
+        if s.pending_reveal_config {
+            s.pending_reveal_config = false
+            let cp = config_path()
+            let exists = std.sys.Fs.exists(cp) catch { std.sys.IoError { .. } => false }
+            if !exists {
+                save_app_config(s.config) catch {
+                    e => std.sys.Stdio.eprintln("mango: initial config write failed: $e")
+                }
+            }
+            ui.desktop.reveal_file(cp) catch {
+                e => set_toast(mut s, "Couldn't open Finder: $e")
+            }
+        }
+        if s.pending_reveal_export {
+            s.pending_reveal_export = false
+            if !s.last_export_path.is_empty() {
+                ui.desktop.reveal_file(s.last_export_path) catch {
+                    e => set_toast(mut s, "Couldn't open Finder: $e")
+                }
+            }
         }
         if s.pending_lab_pick {
             s.pending_lab_pick = false
             let opts = ui.desktop.OpenFileOptions {
                 title: .Some("Choose Manga Page"),
-                prompt: .Some("Test Blur"),
+                prompt: .Some("Open"),
                 allowed_extensions: ["png", "jpg", "jpeg", "webp"]
             }
             let picked = ui.desktop.open_files(opts) catch {
@@ -524,20 +962,63 @@ pub fn run_desktop_app() -> u8 needs { OrtSys, ShieldSys, MangoEngineSys, ui.Win
                 }
             }
         }
-        if s.pending_lab_sample > 0u8 {
-            let which = s.pending_lab_sample
-            s.pending_lab_sample = 0u8
-            let sp = resolve_sample_path(which)
-            if sp.is_empty() {
-                s.lab_status = "Sample manga page not found on disk — use Open Page… instead."
+        if s.pending_lab_paste {
+            s.pending_lab_paste = false
+            let clip = ui.desktop.clipboard_read_png() catch {
+                e => {
+                    std.sys.Stdio.eprintln("mango: clipboard read failed: $e")
+                    .None
+                }
+            }
+            if clip is .Some(png_bytes) {
+                let t0 = std.perf.now_ns()
+                let dec = image.decode(png_bytes.view_of(), image.Caps.default()) catch {
+                    e => {
+                        s.lab_status = "Clipboard image could not be decoded ($e)."
+                        image.Image { w: 0u32, h: 0u32, pixels: [] }
+                    }
+                }
+                if dec.w > 0u32 && dec.h > 0u32 {
+                    let dec_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+                    s.lab_source_path = ""
+                    s.last_export_path = ""
+                    run_lab_on_image(mut r, mut s, dec, dec_ms, "Clipboard")
+                }
             } else {
-                run_lab_on_path(mut r, mut s, sp)
+                set_toast(mut s, "No image on clipboard")
+            }
+            r.invalidate(WinId.Main)
+        }
+        if s.pending_lab_copy {
+            s.pending_lab_copy = false
+            if s.lab_blur_img is .Some(ref_img) {
+                let png = image.png_encode(ref_img) catch {
+                    e => {
+                        set_toast(mut s, "Couldn't encode image: $e")
+                        []
+                    }
+                }
+                if png.len() > 0u64 {
+                    let copied = true
+                    ui.desktop.clipboard_write_png(png.view_of()) catch {
+                        e => {
+                            copied = false
+                            std.sys.Stdio.eprintln("mango: clipboard write failed: $e")
+                        }
+                    }
+                    set_toast(mut s, if copied { "Copied image" } else { "Couldn't copy image" })
+                }
             }
             r.invalidate(WinId.Main)
         }
         if s.pending_lab_rerun {
             s.pending_lab_rerun = false
-            if !s.lab_source_path.is_empty() {
+            if s.lab_orig_img is .Some(orig) {
+                let copy_orig = orig.clone()
+                let lbl = if s.lab_source_path.is_empty() { "Clipboard" } else { "Page" }
+                run_lab_on_image(mut r, mut s, copy_orig, 0u64, lbl)
+                r.invalidate(WinId.Main)
+            } else if !s.lab_source_path.is_empty() {
                 let p = s.lab_source_path.clone()
                 run_lab_on_path(mut r, mut s, p)
                 r.invalidate(WinId.Main)
@@ -547,9 +1028,9 @@ pub fn run_desktop_app() -> u8 needs { OrtSys, ShieldSys, MangoEngineSys, ui.Win
             s.pending_lab_export = false
             if s.lab_blur_img is .Some(ref_img) {
                 let opts = ui.desktop.SaveFileOptions {
-                    title: .Some("Export Protected Manga Page"),
+                    title: .Some("Export Protected Page"),
                     prompt: .Some("Export"),
-                    default_name: .Some("mango_blurred.png"),
+                    default_name: .Some("mango_protected.png"),
                     allowed_extensions: ["png", "jpg", "jpeg"]
                 }
                 let save_to = ui.desktop.save_file(opts) catch {
@@ -557,32 +1038,48 @@ pub fn run_desktop_app() -> u8 needs { OrtSys, ShieldSys, MangoEngineSys, ui.Win
                 }
                 if save_to is .Some(dst) {
                     let enc_ok = if dst.ends_with(".jpg") || dst.ends_with(".jpeg") {
-                        image.jpeg_encode(ref_img, s.cfg.blur.jpeg_quality) catch {
-                            e => { s.lab_status = "JPEG encode failed: $e"; [] }
+                        image.jpeg_encode(ref_img, s.config.blur.jpeg_quality) catch {
+                            e => { s.lab_status = "Export encode failed: $e"; [] }
                         }
                     } else {
                         image.png_encode(ref_img) catch {
-                            e => { s.lab_status = "PNG encode failed: $e"; [] }
+                            e => { s.lab_status = "Export encode failed: $e"; [] }
                         }
                     }
                     if enc_ok.len() > 0u64 {
+                        let wrote = true
                         std.sys.Fs.write(dst, enc_ok) catch {
-                            e => s.lab_status = "Export failed: $e"
+                            e => { s.lab_status = "Export failed: $e"; wrote = false }
                         }
-                        s.lab_status = "Exported to $dst"
+                        if wrote {
+                            s.last_export_path = dst.clone()
+                            set_toast(mut s, "Exported image")
+                        }
                     }
                     r.invalidate(WinId.Main)
                 }
             }
         }
         if s.dirty_config {
-            s.dirty_config = false
-            save_app_config(s.cfg) catch {
-                e => s.status_note = "Save failed: $e"
+            if config_dirty_since_ns == 0u64 {
+                config_dirty_since_ns = now_ns
+            }
+            if now_ns >= config_dirty_since_ns + CONFIG_DEBOUNCE_NS {
+                s.dirty_config = false
+                config_dirty_since_ns = 0u64
+                save_app_config(s.config) catch {
+                    e => set_toast(mut s, "Save failed: $e")
+                }
             }
         }
 
         refresh_telemetry_and_tray(mut s, mut last_tray_active, mut last_tray_paused, mut last_tray_regs)
+    }
+
+    if s.dirty_config {
+        save_app_config(s.config) catch {
+            e => std.sys.Stdio.eprintln("mango: save on exit failed: $e")
+        }
     }
 
     0u8
@@ -594,40 +1091,33 @@ priv fn write_qa_out(msg: str) needs { std.sys.Stdio } {
     }
 }
 
-/// Render EVERY Mango v0.3 UI tab headlessly at Retina 2x (`860x620 -> 1720x1240`) with `motion: .Instant`
-/// and run `ui.lint_layout(..., ui.LayoutLintConfig.strict())` on every rendered scene!
+/// Render every Mango UI tab + permission states headlessly at Retina 2x (`860x620 -> 1720x1240`)
+/// and run `ui.lint_layout(..., ui.LayoutLintConfig.strict())` on every scene.
 pub fn run_ui_qa_render(out_dir: str) -> u8 needs { OrtSys, ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     std.sys.Fs.make_dir_all(out_dir) catch {
         e => { std.sys.Stdio.eprintln("mkdir failed: $e"); return 1u8 }
     }
 
     let cfg = default_app_config()
-    let models_dir = default_models_dir()
-    let models = load_ort_models_ex(models_dir, 4i32, 1i32) catch {
-        e => {
-            std.sys.Stdio.eprintln("qa-render note: models unavailable ($e)")
-            OrtModels.empty()
-        }
-    }
-    defer close_ort_models(models)
-
     let s = UiAppState {
-        cfg: move cfg,
-        lab_models: models,
+        config: move cfg,
+        lab_models: OrtModels.empty(),
         engine_models_ready: true,
         engine_active_mode: 1i32,
         engine_stream_running: true,
+        perm_state: PERM_STATE_ALLOWED,
         screen_permission: true,
         qa_instant_motion: true,
         active_app_name: "Brave Browser",
         active_bundle_id: "com.brave.Browser",
-        frames_scanned: 1428u64,
-        anes_saved: 1242u64,
-        regions_blurred: 39u64,
-        active_overlay_regions: 3u64,
+        last_external_app_name: "Brave Browser",
+        last_external_bundle_id: "com.brave.Browser",
+        frames_scanned: 420u64,
+        anes_saved: 365u64,
+        regions_blurred: 12u64,
+        active_overlay_regions: 2u64,
         track_latency_us: 230u64,
-        infer_latency_ms: 12u64,
-        status_note: "M5 ANE · 0.23 ms Track"
+        infer_latency_ms: 12u64
     }
 
     let win = ui.Window.open(860.0, 620.0, "Mango QA", .Dark, .Headless { scale: .Retina2x })
@@ -637,36 +1127,8 @@ pub fn run_ui_qa_render(out_dir: str) -> u8 needs { OrtSys, ui.WindowHost, std.s
     }
     defer win.close()
 
-    if load_brand_logo_image() is .Some(logo_img) {
+    if load_brand_logo_fallback() is .Some(logo_img) {
         s.logo_id = win.upload_image(logo_img.pixels.view_of(), logo_img.w.to_u64(), logo_img.h.to_u64())
-    }
-
-    let sample = resolve_sample_path(1u8)
-    if !sample.is_empty() && s.lab_models.is_loaded() {
-        let raw = std.sys.Fs.read(sample) catch {
-            e => { std.sys.Stdio.eprintln("qa-render sample read skipped: $e"); [] }
-        }
-        if raw.len() > 0u64 {
-            let dec_res = try image.decode(raw.view_of(), image.Caps.default())
-            if dec_res is .Ok(decoded) {
-                let (pw, ph) = compute_preview_size(decoded.w, decoded.h)
-                s.lab_preview_w = pw
-                s.lab_preview_h = ph
-                s.lab_orig_id = win.upload_image(decoded.pixels.view_of(), decoded.w.to_u64(), decoded.h.to_u64())
-                let bcfg = s.cfg.to_blur_config(false)
-                let pres = try process_page_image(s.lab_models, decoded, bcfg, 0u64)
-                if pres is .Ok(pr) {
-                    s.lab_regions = pr.report.explicit_count
-                    s.lab_shields = pr.report.bubble_shields + pr.report.text_shields + pr.report.face_shields
-                    s.lab_gate_risk = pr.report.gate_risk
-                    s.lab_total_ms = pr.report.gate_ms + pr.report.detect_ms + pr.report.shield_ms + pr.report.blur_ms
-                    s.lab_status = "Soul Eater ch5/032: blurred ${pr.report.explicit_count} regions, shielded ${s.lab_shields} bubbles/text/faces (${s.lab_total_ms} ms ANE)."
-                    if pr.output_image is .Some(bimg) {
-                        s.lab_blur_id = win.upload_image(bimg.pixels.view_of(), bimg.w.to_u64(), bimg.h.to_u64())
-                    }
-                }
-            }
-        }
     }
 
     let scene = ui.Scene.open<AppMsg>(2048u64, 860.0, 620.0)
@@ -699,8 +1161,8 @@ pub fn run_ui_qa_render(out_dir: str) -> u8 needs { OrtSys, ui.WindowHost, std.s
         }
     }
 
-    s.cfg.appearance.theme = .Light
-    s.cfg.appearance.accent = .Mango
+    // Light mode
+    s.config.appearance.theme = .Light
     s.tab = .LiveShield
     scene.invalidate()
     let kind_light = scene.step_host_with(s, mut win) { st, mut v => draw_app_main(WinId.Main, st, mut v) }
@@ -710,6 +1172,20 @@ pub fn run_ui_qa_render(out_dir: str) -> u8 needs { OrtSys, ui.WindowHost, std.s
     let f_light = ui.lint_layout(scene, ui.LayoutLintConfig.strict())
     total_lint += f_light.len()
     write_qa_out("qa-render 07_mango_live_shield_light.png saved=${ok_light} lint_findings=${f_light.len()}\n")
+
+    // Permission-needed & Needs-restart states (dark)
+    s.config.appearance.theme = .Dark
+    s.perm_state = PERM_STATE_NEEDS_RESTART
+    s.screen_permission = false
+    s.engine_stream_running = false
+    scene.invalidate()
+    let kind_perm = scene.step_host_with(s, mut win) { st, mut v => draw_app_main(WinId.Main, st, mut v) }
+    let _ = win.present_offscreen(mut scene, kind_perm, false)
+    let p_perm = std.path.join(out_dir, "08_mango_needs_restart_dark.png")
+    let ok_perm = win.screenshot(p_perm)
+    let f_perm = ui.lint_layout(scene, ui.LayoutLintConfig.strict())
+    total_lint += f_perm.len()
+    write_qa_out("qa-render 08_mango_needs_restart_dark.png saved=${ok_perm} lint_findings=${f_perm.len()}\n")
 
     write_qa_out("qa-render complete: total_lint_findings=${total_lint}\n")
     0u8

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!--
+    Mango runs with macOS Hardened Runtime (--options runtime) and no sandbox.
+    All bundled dylibs (libonnxruntime + transitive deps) are re-signed inside-out
+    with the same Developer ID, so no library-validation or JIT bypass is needed.
+    Screen Recording access is governed by TCC via NSScreenCaptureUsageDescription.
+  -->
+</dict>
+</plist>

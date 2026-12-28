@@ -112,13 +112,6 @@ static OrtSessionOptions *build_session_options(
         return NULL;
     }
 
-    if (intra_threads > 0) {
-        st = api->SetIntraOpNumThreads(opts, intra_threads);
-        if (st) release_status(api, st);
-    }
-    st = api->SetInterOpNumThreads(opts, 1);
-    if (st) release_status(api, st);
-
     st = api->SetSessionGraphOptimizationLevel(opts, ORT_ENABLE_ALL);
     if (st) release_status(api, st);
 
@@ -155,6 +148,28 @@ static OrtSessionOptions *build_session_options(
         } else {
             mode = compute_mode;
         }
+    }
+
+    int32_t eff_intra = (mode == 1 || mode == 2) ? 1 : intra_threads;
+    if (eff_intra > 0) {
+        st = api->SetIntraOpNumThreads(opts, eff_intra);
+        if (st) release_status(api, st);
+    }
+    st = api->SetInterOpNumThreads(opts, 1);
+    if (st) release_status(api, st);
+
+    /* Kill ORT CPU spin-wait in both CoreML ANE and CPU modes */
+    st = api->AddSessionConfigEntry(opts, "session.intra_op.allow_spinning", "0");
+    if (st) release_status(api, st);
+    st = api->AddSessionConfigEntry(opts, "session.inter_op.allow_spinning", "0");
+    if (st) release_status(api, st);
+
+    if (mode == 1 || mode == 2) {
+        /* Prevent ORT from hoarding unused CPU arena memory per CoreML session */
+        st = api->DisableCpuMemArena(opts);
+        if (st) release_status(api, st);
+        st = api->DisableMemPattern(opts);
+        if (st) release_status(api, st);
     }
 
     if (out_active_mode) *out_active_mode = mode;

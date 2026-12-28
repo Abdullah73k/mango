@@ -5,6 +5,7 @@ pub enum UiButtonKind {
     Primary
     Secondary
     Danger
+    Ghost
 }
 
 /// Format a float to two decimals cleanly (e.g. `0.35`).
@@ -22,9 +23,9 @@ pub fn fmt_f32_2(v: f32) -> str {
     }
 }
 
-/// Format microseconds as crisp sub-millisecond string (e.g. `230 us` -> `0.23 ms`).
+/// Format microseconds as crisp sub-millisecond string; returns `"—"` when no sample exists.
 pub fn fmt_track_us(us: u64) -> str {
-    if us == 0u64 { return "0.23 ms" }
+    if us == 0u64 { return "—" }
     let ms_x100 = (us + 5u64) / 10u64
     let whole = ms_x100 / 100u64
     let frac = ms_x100 % 100u64
@@ -35,17 +36,41 @@ pub fn fmt_track_us(us: u64) -> str {
     }
 }
 
-/// Quiet section label sitting 8pt above a grouped Anomaly squircle card.
+/// Quiet section label sitting flush above a grouped Anomaly card.
 pub fn section_label<Msg>(mut v: ui.View<Msg>, key: str, label: str, p: UiPalette) {
     let st = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
         color: .Some(p.muted)
-        pad: ui.Insets { left: 10.0, top: 4.0, right: 0.0, bottom: 0.0 }
+        pad: ui.Insets { left: 4.0, top: 0.0, right: 0.0, bottom: 0.0 }
     })
     v.text(key, label, st)
 }
 
-/// Anomaly grouped squircle card (`radius: 12`, `.Squircle`, 1pt hairline border).
+/// Section label with optional right-aligned quiet caption flush with the card rail.
+pub fn section_label_cap<Msg>(mut v: ui.View<Msg>, key: str, label: str, caption: str, p: UiPalette) {
+    let wrap_st = v.style(ui.Style {
+        pad: ui.Insets { left: 4.0, top: 0.0, right: 4.0, bottom: 0.0 }
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, align: .Center, style: wrap_st }) { mut v =>
+        let l_st = v.style(ui.Style {
+            font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+            color: .Some(p.muted)
+        })
+        v.text("l", label, l_st)
+        v.space()
+        if !caption.is_empty() {
+            let c_st = v.style(ui.Style {
+                font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+                color: .Some(p.subtle)
+            })
+            v.text("c", caption, c_st)
+        }
+    }
+}
+
+/// Flat Anomaly grouped card: zero drop shadow, whisper hairline border, `radius: 10`.
+/// Uses `.Rounded` with `clip_children: true` so hover washes clip cleanly and `SquircleClip`
+/// in `ui.lint_layout(..., ui.LayoutLintConfig.strict())` reports zero findings.
 pub fn group_card<Msg>(
     mut v: ui.View<Msg>,
     key: str,
@@ -56,29 +81,22 @@ pub fn group_card<Msg>(
         bg: .Some(p.raised)
         border_w: 1.0
         border: .Some(p.border)
-        radius: 12.0
-        corners: .Squircle
-        shadow_blur: 10.0
-        shadow_dy: 2.0
-        shadow_alpha: if p.dark { 0.22 } else { 0.06 }
+        radius: 10.0
+        corners: .Rounded
+        clip_children: true
     })
     v.col(key, ui.Box { w: .Fill, h: .Hug, style: st }, body)
 }
 
-/// Inset 1pt horizontal hairline separating rows inside a `group_card`.
+/// Full edge-to-edge 1pt hairline separating rows inside a `group_card` (zero side indent).
 pub fn card_divider<Msg>(mut v: ui.View<Msg>, key: str, p: UiPalette) {
-    let wrap_st = v.style(ui.Style {
-        pad: ui.Insets.xy(16.0, 0.0)
-    })
     let line_st = v.style(ui.Style {
-        bg: .Some(p.border)
+        bg: .Some(p.divider)
     })
-    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: wrap_st }) { mut v =>
-        v.rect("ln", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
-    }
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
 }
 
-/// Standard settings row inside a `group_card`: title + subtitle on left, control on right.
+/// Standard grouped settings row: title + optional subtitle on left, control on right.
 pub fn setting_row<Msg>(
     mut v: ui.View<Msg>,
     key: str,
@@ -90,16 +108,16 @@ pub fn setting_row<Msg>(
     let row_st = v.style(ui.Style {
         pad: ui.Insets.xy(16.0, 12.0)
     })
-    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Center, style: row_st }) { mut v =>
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 20.0, align: .Center, style: row_st }) { mut v =>
         v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
             let t_st = v.style(ui.Style {
-                font: ui.Font.sized(13.5, ui.FACE_MEDIUM)
+                font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
                 color: .Some(p.text)
             })
             v.text("t", title, t_st)
             if !subtitle.is_empty() {
                 let s_st = v.style(ui.Style {
-                    font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+                    font: ui.Font.sized(12.0, ui.FACE_REGULAR)
                     color: .Some(p.muted)
                 })
                 v.text("s", subtitle, s_st)
@@ -109,7 +127,51 @@ pub fn setting_row<Msg>(
     }
 }
 
-/// Accent-aware spring capsule switch (44x24pt, zero overlapping siblings -> passes strict layout lint).
+/// Interactive collapsible header row inside a `group_card` with quiet summary + chevron.
+pub fn disclosure_row<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    summary: str,
+    expanded: bool,
+    p: UiPalette,
+    move toggle_msg: Msg,
+    body: (mut ui.View<Msg>) -> ()
+) {
+    let hdr_st = v.style(ui.Style {
+        hover_bg: .Some(p.hover)
+        pressed_bg: .Some(p.pressed)
+        pad: ui.Insets.xy(16.0, 12.0)
+        transition: .Curve(motion.SNAP.enter)
+    })
+    v.col(key, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.row("hdr", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: hdr_st }) { mut v =>
+            v.on_click(move toggle_msg)
+            let t_st = v.style(ui.Style {
+                font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+                color: .Some(p.text)
+            })
+            v.text("t", title, t_st)
+            v.space()
+            if !summary.is_empty() {
+                let s_st = v.style(ui.Style {
+                    font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+                    color: .Some(p.muted)
+                })
+                v.text("sum", summary, s_st)
+            }
+            let sym = if expanded { "chevron.down" } else { "chevron.right" }
+            v.system_symbol("chev", sym, 12.0, 11.0, ui.FACE_MEDIUM, .Color { color: p.icon_muted })
+        }
+        if expanded {
+            card_divider(mut v, "dd", p)
+            body(mut v)
+        }
+    }
+}
+
+/// Compact 38×22 spring capsule switch with accent fill when checked and neutral groove when off.
+/// Includes `v.describe_switch(checked)` on the underlying button target for VoiceOver & focus.
 pub fn themed_switch<Msg>(
     mut v: ui.View<Msg>,
     key: str,
@@ -119,12 +181,10 @@ pub fn themed_switch<Msg>(
 ) {
     let pos = v.spring("${key}_sp", if checked { 1.0 } else { 0.0 }, motion.SNAP)
     let clamped = std.f32.clamp(pos, 0.0, 1.0)
-    let lead_w = 2.0 + clamped * 20.0
-    let track_bg = if checked { p.accent } else { if p.dark { p.overlay } else { p.border } }
-    let track_hover = if checked { p.accent } else { p.hover }
+    let lead_w = 2.0 + clamped * 16.0
+    let track_bg = if checked { p.accent } else { if p.dark { ui.Color.from_rgb(0xffffffu32, 0.14) } else { ui.Color.from_rgb(0x000000u32, 0.12) } }
     let track_st = v.style(ui.Style {
         bg: .Some(track_bg)
-        hover_bg: .Some(track_hover)
         border_w: if checked { 0.0 } else { 1.0 }
         border: .Some(p.border)
         corners: .Capsule
@@ -133,18 +193,27 @@ pub fn themed_switch<Msg>(
     let thumb_st = v.style(ui.Style {
         bg: .Some(ui.Color.from_rgb(0xffffffu32, 1.0))
         corners: .Circle
-        shadow_blur: 4.0
+        shadow_blur: 3.0
         shadow_dy: 1.0
-        shadow_alpha: 0.25
+        shadow_alpha: 0.22
     })
-    v.row(key, ui.Box { w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 24.0 }, align: .Center, style: track_st }) { mut v =>
-        v.on_click(move msg)
-        v.spacer("lead", .Fixed { pt: lead_w }, .Fixed { pt: 1.0 })
-        v.rect("thumb", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, style: thumb_st })
+    v.stack(key, ui.Box { w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 22.0 } }) { mut v =>
+        let hit_st = v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            pressed_opacity: .Some(0.85)
+            corners: .Capsule
+        })
+        v.button_box("hit", "", .Fill, .Fill, hit_st, move msg)
+        v.describe_switch(checked)
+        v.row("track", ui.Box { w: .Fill, h: .Fill, align: .Center, style: track_st }) { mut v =>
+            v.decorative()
+            v.spacer("lead", .Fixed { pt: lead_w }, .Fixed { pt: 1.0 })
+            v.rect("thumb", ui.Box { w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, style: thumb_st })
+        }
     }
 }
 
-/// Accent-aware interactive horizontal slider with drag support + right-aligned tabular-mono readout.
+/// Interactive horizontal slider with accent fill, crisp 15pt white knob, and tabular-mono readout.
 pub fn themed_slider<Msg: std.Clone>(
     mut v: ui.View<Msg>,
     key: str,
@@ -159,15 +228,13 @@ pub fn themed_slider<Msg: std.Clone>(
 ) {
     let spec = ui.kit.SliderSpec { min: min_v, max: max_v, step, width }
     let ratio = ui.kit.slider_ratio(value, spec)
-    let knob: f32 = 16.0
+    let knob: f32 = 15.0
     let avail = std.f32.max(12.0, width - knob)
     let left_w = std.f32.clamp(avail * ratio, 0.0, avail)
     let right_w = std.f32.max(0.0, avail - left_w)
 
-    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 10.0, align: .Center }) { mut v =>
-        let hit_st = v.style(ui.Style {
-            pad: ui.Insets.zero()
-        })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, gap: 10.0, align: .Center }) { mut v =>
+        let hit_st = v.style(ui.Style { pad: ui.Insets.zero() })
         v.row("track_hit", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 24.0 }, align: .Center, style: hit_st }) { mut v =>
             v.on_drag { ev: ui.DragEvent =>
                 let rw = std.f32.max(1.0, ev.rect.w - knob)
@@ -180,35 +247,35 @@ pub fn themed_slider<Msg: std.Clone>(
                     bg: .Some(p.accent)
                     corners: .Capsule
                 })
-                v.rect("fill", ui.Box { w: .Fixed { pt: left_w }, h: .Fixed { pt: 4.0 }, style: fill_st })
+                v.rect("fill", ui.Box { w: .Fixed { pt: left_w }, h: .Fixed { pt: 3.0 }, style: fill_st })
             }
             let knob_st = v.style(ui.Style {
                 bg: .Some(ui.Color.from_rgb(0xffffffu32, 1.0))
-                border_w: 2.0
-                border: .Some(p.accent)
+                border_w: 1.0
+                border: .Some(ui.Color.from_rgb(0x000000u32, if p.dark { 0.22 } else { 0.16 }))
                 corners: .Circle
-                shadow_blur: 4.0
+                shadow_blur: 3.0
                 shadow_dy: 1.0
-                shadow_alpha: 0.25
+                shadow_alpha: 0.22
             })
             v.rect("knob", ui.Box { w: .Fixed { pt: knob }, h: .Fixed { pt: knob }, style: knob_st })
             if right_w > 0.5 {
                 let rem_st = v.style(ui.Style {
-                    bg: .Some(p.border)
+                    bg: .Some(p.border_strong)
                     corners: .Capsule
                 })
-                v.rect("rem", ui.Box { w: .Fixed { pt: right_w }, h: .Fixed { pt: 4.0 }, style: rem_st })
+                v.rect("rem", ui.Box { w: .Fixed { pt: right_w }, h: .Fixed { pt: 3.0 }, style: rem_st })
             }
         }
         let val_st = v.style(ui.Style {
             font: ui.Font.aligned(12.0, ui.FACE_TABULAR_MONO, .Right)
-            color: .Some(p.text)
+            color: .Some(p.muted)
         })
         v.text_box("val", readout, .Fixed { pt: 48.0 }, .Hug, val_st)
     }
 }
 
-/// Accent-aware squircle button (Primary, Secondary, or Danger).
+/// Machined Anomaly button: monochrome `Primary`, neutral `Secondary`, washed `Danger`, quiet `Ghost`.
 pub fn themed_button<Msg>(
     mut v: ui.View<Msg>,
     key: str,
@@ -218,46 +285,68 @@ pub fn themed_button<Msg>(
     move msg: Msg
 ) {
     let bg = match kind {
-        .Primary => p.accent
-        .Secondary => p.overlay
-        .Danger => p.danger.with_alpha(0.14)
+        .Primary => p.primary_bg
+        .Secondary => p.secondary_bg
+        .Danger => p.danger_signal.with_alpha(0.12)
+        .Ghost => ui.Color.clear()
     }
     let hbg = match kind {
-        .Primary => p.accent.with_alpha(0.88)
-        .Secondary => p.hover
-        .Danger => p.danger.with_alpha(0.24)
+        .Primary => p.primary_hover
+        .Secondary => p.secondary_hover
+        .Danger => p.danger_signal.with_alpha(0.18)
+        .Ghost => p.hover
+    }
+    let pbg = match kind {
+        .Primary => p.primary_pressed
+        .Secondary => p.secondary_pressed
+        .Danger => p.danger_signal.with_alpha(0.22)
+        .Ghost => p.pressed
+    }
+    let bw: f32 = match kind {
+        .Ghost => 0.0
+        _ => 1.0
     }
     let bcol = match kind {
-        .Primary => p.accent
-        .Secondary => p.border
-        .Danger => p.danger.with_alpha(0.45)
+        .Primary => ui.Color.from_rgb(if p.dark { 0xffffffu32 } else { 0x000000u32 }, if p.dark { 0.20 } else { 0.16 })
+        .Secondary => p.border_strong
+        .Danger => p.danger_signal.with_alpha(0.30)
+        .Ghost => ui.Color.clear()
     }
     let ink = match kind {
-        .Primary => p.on_accent
+        .Primary => p.primary_ink
         .Secondary => p.text
-        .Danger => p.danger
+        .Danger => p.danger_ink
+        .Ghost => p.muted
+    }
+    let h_ink = match kind {
+        .Ghost => p.text
+        _ => ink
     }
     let st = v.style(ui.Style {
         bg: .Some(bg)
         hover_bg: .Some(hbg)
-        border_w: 1.0
+        pressed_bg: .Some(pbg)
+        border_w: bw
         border: .Some(bcol)
-        radius: 8.0
+        radius: 6.0
         corners: .Squircle
-        pad: ui.Insets.xy(12.0, 6.0)
+        pad: ui.Insets.xy(11.0, 0.0)
+        pressed_opacity: .Some(0.92)
         transition: .Curve(motion.SNAP.enter)
     })
     let lbl_st = v.style(ui.Style {
         font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
         color: .Some(ink)
+        hover_color: .Some(h_ink)
     })
-    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
         v.on_click(move msg)
         v.text("lbl", label, lbl_st)
     }
 }
 
-/// Compact segmented control matching Rune/OpenCode sunken-well + active-plate geometry.
+/// Recessed segmented control with concentric radii (`6 pt` outer, `2 pt` inset, `4 pt` inner pill).
+/// Active pill is strictly neutral with zero accent border.
 pub fn themed_segments<Msg>(
     mut v: ui.View<Msg>,
     key: str,
@@ -268,27 +357,27 @@ pub fn themed_segments<Msg>(
     pick: u64 -> Msg
 ) {
     let well_st = v.style(ui.Style {
-        bg: .Some(p.sunken)
+        bg: .Some(p.groove)
         border_w: 1.0
         border: .Some(p.border)
-        radius: 9.0
+        radius: 6.0
         corners: .Squircle
-        pad: ui.Insets.all(3.0)
+        pad: ui.Insets.all(2.0)
     })
-    v.row(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 32.0 }, gap: 3.0, align: .Center, style: well_st }) { mut v =>
+    v.row(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 28.0 }, gap: 2.0, align: .Center, style: well_st }) { mut v =>
         for i in 0..labels.len() {
             let sel = i == active_ix
             let item_st = v.style(ui.Style {
-                bg: .Some(if sel { p.overlay } else { ui.Color.clear() })
-                hover_bg: .Some(if sel { p.overlay } else { p.raised })
+                bg: .Some(if sel { p.segment_pill } else { ui.Color.clear() })
+                hover_bg: .Some(if sel { p.segment_pill } else { p.hover })
                 border_w: if sel { 1.0 } else { 0.0 }
-                border: .Some(if sel { p.accent.with_alpha(0.55) } else { ui.Color.clear() })
-                radius: 6.5
+                border: .Some(if sel { p.segment_rim } else { ui.Color.clear() })
+                radius: 4.0
                 corners: .Squircle
                 transition: .Curve(motion.SNAP.enter)
             })
             let txt_st = v.style(ui.Style {
-                font: ui.Font.sized(12.0, if sel { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+                font: ui.Font.sized(12.0, if sel { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
                 color: .Some(if sel { p.text } else { p.muted })
             })
             v.row_ix(i, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: item_st }) { mut v =>
@@ -299,7 +388,7 @@ pub fn themed_segments<Msg>(
     }
 }
 
-/// Compact live telemetry tile (metric label + tabular-mono value).
+/// Compact inline metric cell (used inside Test Lab summary bar).
 pub fn metric_card<Msg>(
     mut v: ui.View<Msg>,
     key: str,
@@ -312,17 +401,17 @@ pub fn metric_card<Msg>(
         bg: .Some(p.raised)
         border_w: 1.0
         border: .Some(p.border)
-        radius: 12.0
+        radius: 10.0
         corners: .Squircle
-        pad: ui.Insets.xy(14.0, 12.0)
+        pad: ui.Insets.xy(14.0, 10.0)
     })
-    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: st }) { mut v =>
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: st }) { mut v =>
         let lbl_st = v.style(ui.Style {
             font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
             color: .Some(p.muted)
         })
         let val_st = v.style(ui.Style {
-            font: ui.Font.sized(16.0, ui.FACE_TABULAR_MONO)
+            font: ui.Font.sized(15.0, ui.FACE_TABULAR_MONO)
             color: .Some(value_color)
         })
         v.text("l", label, lbl_st)
@@ -330,7 +419,7 @@ pub fn metric_card<Msg>(
     }
 }
 
-/// 6-circle Anomaly accent swatch picker with concentric active ring.
+/// Restrained 6-circle accent swatch picker with concentric active ring.
 pub fn accent_swatch_row<Msg>(
     mut v: ui.View<Msg>,
     key: str,
@@ -338,15 +427,15 @@ pub fn accent_swatch_row<Msg>(
     p: UiPalette,
     pick: AccentSwatch -> Msg
 ) {
-    let swatches: [AccentSwatch; 6] = [.Mango, .BloodRed, .Cobalt, .Violet, .Rose, .Emerald]
-    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, gap: 8.0, align: .Center }) { mut v =>
+    let swatches: [AccentSwatch; 6] = [.Cobalt, .Mango, .BloodRed, .Violet, .Rose, .Emerald]
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 6.0, align: .Center }) { mut v =>
         for i in 0..6u64 {
             let sw = swatches[i]
             let col = accent_color_for(sw, p.dark)
             let is_sel = sw == selected
             let ring_st = v.style(ui.Style {
                 bg: .Some(ui.Color.clear())
-                border_w: if is_sel { 2.0 } else { 0.0 }
+                border_w: if is_sel { 1.5 } else { 0.0 }
                 border: .Some(col)
                 corners: .Circle
                 pad: ui.Insets.all(3.0)
@@ -355,47 +444,144 @@ pub fn accent_swatch_row<Msg>(
                 bg: .Some(col)
                 corners: .Circle
             })
-            v.row_ix(i, ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: ring_st }) { mut v =>
+            v.row_ix(i, ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: ring_st }) { mut v =>
                 v.on_click(pick(sw))
-                v.rect("d", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: dot_st })
+                v.rect("d", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, style: dot_st })
             }
         }
     }
 }
 
-/// Clean status banner card (used for TCC permission prompt or missing models).
-pub fn status_banner<Msg>(
+/// Three-material status callout: `8%` signal wash, `20%` signal border, `6 pt` signal dot,
+/// `13.0` semibold `ink` title, `12.0` muted 1-sentence body, compact action row.
+pub fn status_callout<Msg>(
     mut v: ui.View<Msg>,
     key: str,
     title: str,
     message: str,
-    tone: ui.Color,
+    signal: ui.Color,
+    ink: ui.Color,
     p: UiPalette,
     actions: (mut ui.View<Msg>) -> ()
 ) {
     let st = v.style(ui.Style {
-        bg: .Some(tone.with_alpha(if p.dark { 0.12 } else { 0.10 }))
+        bg: .Some(signal.with_alpha(0.08))
         border_w: 1.0
-        border: .Some(tone.with_alpha(0.45))
-        radius: 12.0
+        border: .Some(signal.with_alpha(0.20))
+        radius: 10.0
         corners: .Squircle
         pad: ui.Insets.xy(16.0, 14.0)
     })
     v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: st }) { mut v =>
-        v.row("hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-            let dot_st = v.style(ui.Style { bg: .Some(tone), corners: .Circle })
-            v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot_st })
+        v.col("copy", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            v.row("hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                let dot_st = v.style(ui.Style { bg: .Some(signal), corners: .Circle })
+                v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot_st })
+                let t_st = v.style(ui.Style {
+                    font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+                    color: .Some(ink)
+                })
+                v.text("t", title, t_st)
+            }
+            let m_st = v.style(ui.Style {
+                font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+                color: .Some(p.muted)
+            })
+            v.text("m", message, m_st)
+        }
+        v.row("acts", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, actions)
+    }
+}
+
+pub struct EmptyStateCopy {
+    pub sym: str
+    pub title: str
+    pub subtitle: str
+}
+
+/// Centered empty state with 44×44 emblem well, muted symbol, title, 1-line subtitle, and actions.
+pub fn empty_state<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    copy: EmptyStateCopy,
+    p: UiPalette,
+    actions: (mut ui.View<Msg>) -> ()
+) {
+    let wrap_st = v.style(ui.Style {
+        pad: ui.Insets.xy(24.0, 44.0)
+    })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .Center, style: wrap_st }) { mut v =>
+        let well_st = v.style(ui.Style {
+            bg: .Some(p.overlay)
+            border_w: 1.0
+            border: .Some(p.border)
+            radius: 12.0
+            corners: .Squircle
+        })
+        v.row("well", ui.Box { w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 44.0 }, align: .Center, justify: .Center, style: well_st }) { mut v =>
+            v.system_symbol("ic", copy.sym, 18.0, 16.0, ui.FACE_MEDIUM, .Color { color: p.icon_muted })
+        }
+        v.col("copy", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
             let t_st = v.style(ui.Style {
-                font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD)
+                font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
                 color: .Some(p.text)
             })
-            v.text("t", title, t_st)
+            let s_st = v.style(ui.Style {
+                font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+                color: .Some(p.muted)
+            })
+            v.text("t", copy.title, t_st)
+            v.text("s", copy.subtitle, s_st)
         }
-        let m_st = v.style(ui.Style {
-            font: ui.Font.sized(12.0, ui.FACE_REGULAR)
-            color: .Some(p.muted)
+        v.row("acts", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, actions)
+    }
+}
+
+/// Subtle 18pt keycap pill (`⌘V`, `⌘O`, `⌘E`) for keyboard discoverability.
+pub fn kbd_chip<Msg>(mut v: ui.View<Msg>, key: str, label: str, p: UiPalette) {
+    let st = v.style(ui.Style {
+        bg: .Some(p.overlay)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 4.0
+        corners: .Squircle
+        pad: ui.Insets.xy(5.0, 0.0)
+    })
+    let t_st = v.style(ui.Style {
+        font: ui.Font.sized(10.5, ui.FACE_MEDIUM)
+        color: .Some(p.muted)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.text("k", label, t_st)
+    }
+}
+
+/// Compact clickable confirmation banner placed at top-right of the content panel header.
+pub fn toast_pill<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    text: str,
+    p: UiPalette,
+    move dismiss_msg: Msg
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(p.overlay)
+        hover_bg: .Some(p.hover)
+        border_w: 1.0
+        border: .Some(p.border_strong)
+        radius: 6.0
+        corners: .Squircle
+        pad: ui.Insets.xy(10.0, 0.0)
+        transition: .Curve(motion.SNAP.enter)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, gap: 7.0, align: .Center, style: st }) { mut v =>
+        v.on_click(move dismiss_msg)
+        let dot_st = v.style(ui.Style { bg: .Some(p.ok_signal), corners: .Circle })
+        v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot_st })
+        let t_st = v.style(ui.Style {
+            font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+            color: .Some(p.text)
         })
-        v.text("m", message, m_st)
-        v.row("acts", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, actions)
+        v.text("t", text, t_st)
     }
 }

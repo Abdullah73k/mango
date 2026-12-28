@@ -149,7 +149,9 @@ void mango_engine_configure(
     int32_t scroll_tracking,
     int32_t scroll_guard,
     int32_t strict_seinen,
-    int32_t cadence_ms
+    int32_t cadence_ms,
+    float   panel_det_thresh,
+    int32_t scroll_guard_hold_ms
 );
 
 /*
@@ -185,6 +187,29 @@ uint64_t mango_engine_active_app(
     uint64_t name_cap,
     char    *bundle_buf,
     uint64_t bundle_cap
+);
+
+/*
+ * Copies the last observed non-Mango application name and/or bundle ID (zero polling).
+ * Useful for "Ignore Last App" so users ignore Safari/Brave instead of Mango itself.
+ * Returns byte length written to `bundle_buf` (or `name_buf` if `bundle_buf` is NULL).
+ */
+uint64_t mango_engine_last_external_app(
+    char    *name_buf,
+    uint64_t name_cap,
+    char    *bundle_buf,
+    uint64_t bundle_cap
+);
+
+/*
+ * Reads the most recent SCStream / engine error code and concise message.
+ * Writes error code into *out_code (when non-NULL) and message into buf (when non-NULL).
+ * Returns byte length written to buf (0 when no active error).
+ */
+uint64_t mango_engine_last_error(
+    int32_t *out_code,
+    char    *buf,
+    uint64_t cap
 );
 
 /* ---- 5. Synchronous Offline Pipeline Entry Point (Lab & Verification) ---- */

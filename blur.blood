@@ -243,8 +243,9 @@ pub fn apply_styled_censor(
     img: image.Image,
     explicit_regions: [DetBox],
     shields: [DetBox],
-    cfg: BlurConfig
+    config: BlurConfig
 ) -> image.Image {
+    let cfg = config
     let w = img.w
     let h = img.h
     if explicit_regions.len() == 0 || w == 0 || h == 0 {

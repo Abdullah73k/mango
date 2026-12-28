@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
+cd "$ROOT"
+
+if ! command -v blood >/dev/null 2>&1 && [ -x "$HOME/.blood/bin/blood" ]; then
+    export PATH="$HOME/.blood/bin:$PATH"
+fi
+
+echo "==> [1/5] blood check"
+blood check
+
+echo "==> [2/5] blood lint"
+blood lint
+
+echo "==> [3/5] blood test"
+blood test
+
+echo "==> [4/5] clang syntax/warning check (C/Obj-C)"
+if [ "$(uname -s)" = "Darwin" ]; then
+    for f in c/shield_macos.m c/mango_engine_macos.m c/updater_macos.m c/ort_shim.c c/fast_prep.c c/scroll_tracker.c; do
+        echo "    clang -fsyntax-only $f"
+        if [ "${f##*.}" = "m" ]; then
+            clang -fsyntax-only -fobjc-arc -Wall -Wextra -Werror -Wdeprecated-declarations -std=c17 -Ic -I/opt/homebrew/include "$f"
+        else
+            clang -fsyntax-only -Wall -Wextra -Werror -Wdeprecated-declarations -std=c17 -Ic -I/opt/homebrew/include "$f"
+        fi
+    done
+else
+    echo "    skipped (non-Darwin host)"
+fi
+
+echo "==> [5/5] hardcoded /Users/ path check"
+if grep -rnE '/Users/' --include='*.blood' --include='*.c' --include='*.h' --include='*.m' --exclude-dir=.git --exclude-dir=dist . ; then
+    echo "FAIL: found hardcoded /Users/ path(s) in source files above." >&2
+    exit 1
+fi
+
+echo "All checks passed."

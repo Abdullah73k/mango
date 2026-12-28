@@ -1,0 +1,65 @@
+name: Check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: check-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.25"
+
+jobs:
+  check-macos-arm64:
+    runs-on: macos-15
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ONNX Runtime
+        run: brew install onnxruntime
+
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-macos-arm64-${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          ver="${BLOOD_VERSION}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          archive="blood-${ver}-macos-arm64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          (cd "$tmp" && grep "  ${archive}$" SHA256SUMS.txt > archive.sha256 && shasum -a 256 -c archive.sha256)
+          mkdir -p "$HOME/.blood/toolchains/v${ver}" "$HOME/.blood/bin"
+          tar -xzf "${tmp}/${archive}" -C "$HOME/.blood/toolchains/v${ver}"
+          ln -sfn "$HOME/.blood/toolchains/v${ver}/blood" "$HOME/.blood/bin/blood"
+
+      - name: Add Blood to PATH
+        run: echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Run checks, lint, and tests
+        run: |
+          set -euo pipefail
+          if [ -x ./scripts/check ]; then
+            ./scripts/check
+          else
+            blood check
+            blood lint
+            blood test
+            clang -fsyntax-only -fobjc-arc -std=c17 -Wall -Wextra -Werror -Wdeprecated-declarations -Ic c/updater_macos.m
+            clang -fsyntax-only -std=c17 -Wall -Wextra -Werror -Ic c/fast_prep.c c/scroll_tracker.c
+            clang -fsyntax-only -std=c17 -Wall -Wextra -Werror -Ic -I/opt/homebrew/include c/ort_shim.c
+          fi

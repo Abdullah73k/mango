@@ -63,7 +63,7 @@ pub struct GateScore {
 
 @derive(Copy, Show)
 pub struct BlurConfig {
-    pub gate_thresh: f32 = 0.35
+    pub gate_thresh: f32 = 0.15
     pub det_thresh: f32 = 0.45
     pub panel_det_thresh: f32 = 0.34
     pub bubble_thresh: f32 = 0.35
@@ -90,6 +90,7 @@ pub struct ModelPaths {
     pub gate: str
     pub gate_is_3class: bool
     pub booru: str
+    pub booru_384: str
     pub nevermore: str
     pub balloon: str
     pub manga109: str

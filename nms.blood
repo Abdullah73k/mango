@@ -110,6 +110,7 @@ pub fn parse_booru_filtered(
     if stride <= 4 || n_anchors == 0 { return [] }
     let n_classes = stride - 4
     let inv_scale = 1.0 / scale
+    let sprd_thresh = std.f32.min(conf_thresh, 0.30)
     let cands: Vec<DetBox> = []
 
     for a in 0..n_anchors {
@@ -126,7 +127,8 @@ pub fn parse_booru_filtered(
                 best_cls = c
             }
         }
-        if best_score >= conf_thresh {
+        let req_thresh = if best_cls == 10 || best_cls == 12 { sprd_thresh } else { conf_thresh }
+        if best_score >= req_thresh {
             if booru_explicit_kind(best_cls, parts) is .Some(kind) {
                 let cx = if channels_first { raw[a] } else { raw[a * stride] }
                 let cy = if channels_first { raw[n_anchors + a] } else { raw[a * stride + 1] }
@@ -249,10 +251,118 @@ pub fn parse_nevermore_male_chests(
     out
 }
 
-/// Remove `Breasts` / `SideBoob` detections that overlap a verified `male_breast_exposed` box.
+/// Auxiliary anatomical cues parsed from Stage-1 `booru` output:
+///   - `lower_cues`: `nopan`/`ass`/`sprd`/`vsprd >= 0.15` (exempts full-body nude characters from male-chest veto)
+///   - `hips`: `hip >= 0.65` (confirms full-body nude posture for borderline chest fallback)
+///   - `soft_chests`: `boob`/`sideb >= 0.35` (only promoted when a `hip` lies directly underneath)
+pub struct BooruAuxCues {
+    pub lower_cues: Vec<Rect>
+    pub hips: Vec<Rect>
+    pub soft_chests: Vec<DetBox>
+}
+
+pub fn parse_booru_aux_cues(
+    raw: [f32],
+    d1: u64,
+    d2: u64,
+    scale: f32,
+    dx: f32,
+    dy: f32,
+    img_w: f32,
+    img_h: f32,
+    parts: DetectionParts
+) -> BooruAuxCues {
+    let channels_first = d1 <= 100 && d2 > d1
+    let n_anchors = if channels_first { d2 } else { d1 }
+    let stride = if channels_first { d1 } else { d2 }
+    if stride <= 4 || n_anchors == 0 {
+        return BooruAuxCues { lower_cues: [], hips: [], soft_chests: [] }
+    }
+    let n_classes = stride - 4
+    let inv_scale = 1.0 / scale
+    let low_cands: Vec<DetBox> = []
+    let hip_cands: Vec<DetBox> = []
+    let chest_cands: Vec<DetBox> = []
+
+    for a in 0..n_anchors {
+        let best_cls: u64 = 0
+        let best_score: f32 = 0.0
+        for c in 0..n_classes {
+            let score = if channels_first {
+                raw[(4 + c) * n_anchors + a]
+            } else {
+                raw[a * stride + (4 + c)]
+            }
+            if score > best_score {
+                best_score = score
+                best_cls = c
+            }
+        }
+        let is_low = (best_cls == 6 || best_cls == 8 || best_cls == 10 || best_cls == 12) && best_score >= 0.15
+        let is_hip = best_cls == 13 && best_score >= 0.65
+        let is_chest = (best_cls == 2 || best_cls == 4) && best_score >= 0.35
+        if !is_low && !is_hip && !is_chest { continue }
+
+        let cx = if channels_first { raw[a] } else { raw[a * stride] }
+        let cy = if channels_first { raw[n_anchors + a] } else { raw[a * stride + 1] }
+        let bw = if channels_first { raw[2 * n_anchors + a] } else { raw[a * stride + 2] }
+        let bh = if channels_first { raw[3 * n_anchors + a] } else { raw[a * stride + 3] }
+        let x1 = std.f32.clamp((cx - bw * 0.5 - dx) * inv_scale, 0.0, img_w)
+        let y1 = std.f32.clamp((cy - bh * 0.5 - dy) * inv_scale, 0.0, img_h)
+        let x2 = std.f32.clamp((cx + bw * 0.5 - dx) * inv_scale, 0.0, img_w)
+        let y2 = std.f32.clamp((cy + bh * 0.5 - dy) * inv_scale, 0.0, img_h)
+        if x2 <= x1 + 2.0 || y2 <= y1 + 2.0 { continue }
+
+        let rect = Rect { x1, y1, x2, y2 }
+        if is_low {
+            low_cands.push(DetBox { kind: .Crotch, conf: best_score, rect })
+        }
+        if is_hip {
+            hip_cands.push(DetBox { kind: .FallbackBody, conf: best_score, rect })
+        }
+        if is_chest {
+            if booru_explicit_kind(best_cls, parts) is .Some(kind) {
+                chest_cands.push(DetBox { kind, conf: best_score, rect })
+            }
+        }
+    }
+
+    let low_nms = nms_boxes(move low_cands, 0.45, false)
+    let hip_nms = nms_boxes(move hip_cands, 0.45, true)
+    let soft_chests = nms_boxes(move chest_cands, 0.45, true)
+
+    let lower_cues: Vec<Rect> = []
+    for i in 0..low_nms.len() { lower_cues.push(low_nms[i].rect) }
+    let hips: Vec<Rect> = []
+    for i in 0..hip_nms.len() { hips.push(hip_nms[i].rect) }
+
+    BooruAuxCues { lower_cues: move lower_cues, hips: move hips, soft_chests: move soft_chests }
+}
+
+pub fn rect_has_below(upper: Rect, below: [Rect], x_factor: f32, y_factor: f32) -> bool {
+    let cx_u = (upper.x1 + upper.x2) * 0.5
+    let cy_u = (upper.y1 + upper.y2) * 0.5
+    let wu = std.f32.max(1.0, upper.x2 - upper.x1)
+    let hu = std.f32.max(1.0, upper.y2 - upper.y1)
+    for i in 0..below.len() {
+        let b = below[i]
+        let cx_b = (b.x1 + b.x2) * 0.5
+        let cy_b = (b.y1 + b.y2) * 0.5
+        let dx = if cx_b >= cx_u { cx_b - cx_u } else { cx_u - cx_b }
+        let dy = cy_b - cy_u
+        if dx < x_factor * wu && dy > 0.0 && dy < y_factor * hu {
+            return true
+        }
+    }
+    false
+}
+
+/// Remove `Breasts` / `SideBoob` detections that overlap a verified `male_breast_exposed` box,
+/// unless a lower-body explicit cue lies directly below the chest (full-body nude character).
 pub fn apply_male_chest_veto(
     move explicit: Vec<DetBox>,
     male_chests: [Rect],
+    lower_cues: [Rect],
     iou_thresh: f32
 ) -> (Vec<DetBox>, u64) {
     if male_chests.len() == 0 {
@@ -271,7 +381,7 @@ pub fn apply_male_chest_veto(
             } else {
                 false
             }
-            if hit_male {
+            if hit_male && !rect_has_below(d.rect, lower_cues, 1.2, 3.0) {
                 vetoed += 1u64
                 continue
             }

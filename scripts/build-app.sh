@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Build self-contained Mango.app for macOS (Apple Silicon / Intel).
+# Build self-contained Mango.app for macOS with permanent zero-prompt local signing.
 # Usage:
-#   scripts/build-app.sh [--install] [--open] [--bundle-models] [--skip-build] [--agent-only]
+#   scripts/build-app.sh [--install] [--open] [--bundle-models] [--skip-build] [--agent-only] [--test-build]
 #
 # Environment overrides:
-#   MANGO_SIGN_IDENTITY     Codesign identity (default: "-" ad-hoc, zero Keychain popups)
+#   MANGO_SIGN_IDENTITY     Codesign identity (default: auto-setup permanent local Mango keychain!)
+#   MANGO_SIGN_KEYCHAIN     Keychain path for signing identity
 #   MANGO_VERSION           CFBundleShortVersionString (default: parsed from package.blood)
 #   MANGO_BUILD_NUMBER      CFBundleVersion (default: git rev-list --count HEAD)
 #   MANGO_MODELS            Models dir when --bundle-models is passed
@@ -15,15 +16,12 @@ APP_NAME="Mango"
 BUNDLE_ID="com.abdullah.mango"
 EXEC_NAME="mango"
 
-# Default to ad-hoc signing ("-") for instant, zero-prompt local builds.
-# Set MANGO_SIGN_IDENTITY="Apple Development: ..." to opt into Keychain signing manually.
-IDENTITY="${MANGO_SIGN_IDENTITY:--}"
-
 DO_INSTALL=0
 DO_OPEN=0
 BUNDLE_MODELS=0
 SKIP_BUILD=0
 AGENT_ONLY=0
+TEST_BUILD=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -32,8 +30,9 @@ while [ $# -gt 0 ]; do
     --bundle-models) BUNDLE_MODELS=1 ;;
     --skip-build)    SKIP_BUILD=1 ;;
     --agent-only)    AGENT_ONLY=1 ;;
+    --test-build)    TEST_BUILD=1 ;;
     -h|--help)
-      sed -n '2,10p' "$0"
+      sed -n '2,12p' "$0"
       exit 0
       ;;
     *)
@@ -43,6 +42,35 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+
+# Following Anomaly Hex: isolate ad-hoc test builds under a separate bundle ID
+# so throwaway builds NEVER corrupt the installed Mango.app Screen Recording TCC grant.
+if [ "$TEST_BUILD" = 1 ]; then
+  APP_NAME="Mango Test"
+  BUNDLE_ID="com.abdullah.mango.test"
+  IDENTITY="-"
+  SIGN_KEYCHAIN=""
+  SIGN_IS_SELF_SIGNED=0
+else
+  LOCAL_KC="$HOME/Library/Keychains/mango-signing.keychain-db"
+  LOCAL_PASS_FILE="$HOME/.config/mango/signing-keychain-pass"
+  LOCAL_SHA1_FILE="$HOME/.config/mango/signing-cert-sha1"
+  SIGN_IS_SELF_SIGNED=0
+
+  if [ -n "${MANGO_SIGN_IDENTITY:-}" ]; then
+    IDENTITY="$MANGO_SIGN_IDENTITY"
+    SIGN_KEYCHAIN="${MANGO_SIGN_KEYCHAIN:-}"
+  else
+    # Ensure our isolated, zero-prompt 10-year local signing keychain exists
+    if [ ! -f "$LOCAL_KC" ] || [ ! -f "$LOCAL_PASS_FILE" ] || [ ! -f "$LOCAL_SHA1_FILE" ]; then
+      "$ROOT/scripts/setup-local-signing.sh"
+    fi
+    security unlock-keychain -p "$(cat "$LOCAL_PASS_FILE")" "$LOCAL_KC"
+    IDENTITY="$(cat "$LOCAL_SHA1_FILE")"
+    SIGN_KEYCHAIN="$LOCAL_KC"
+    SIGN_IS_SELF_SIGNED=1
+  fi
+fi
 
 export PATH="$HOME/.blood/bin:$PATH"
 VERSION="${MANGO_VERSION:-$(awk -F'"' '/^[[:space:]]*version:/ { print $2; exit }' "$ROOT/package.blood")}"
@@ -56,6 +84,8 @@ BUNDLE="$OUT_DIR/$APP_NAME.app"
 BUILT_BIN="$OUT_DIR/$EXEC_NAME.release"
 
 mkdir -p "$OUT_DIR"
+# Clean up retired NoramlManga legacy bundle if present
+rm -rf "$OUT_DIR/NoramlManga.app"
 
 # 1. Build release Blood binary
 if [ "$SKIP_BUILD" = 0 ]; then
@@ -124,7 +154,7 @@ cat > "$BUNDLE/Contents/Info.plist" <<PLIST
   <key>LSUIElement</key><${LSUI_VAL}/>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
-  <key>NSScreenCaptureUsageDescription</key><string>Mango captures screen frames locally to detect and blur explicit manga regions in real time. All AI inference runs 100% on-device; frames never leave your Mac.</string>
+  <key>NSScreenCaptureUsageDescription</key><string>Mango reads screen frames locally to blur explicit manga panels in real time. Everything stays on this Mac.</string>
 </dict>
 </plist>
 PLIST
@@ -216,42 +246,50 @@ for f in "$BUNDLE/Contents/MacOS/$EXEC_NAME" "$BUNDLE/Contents/Frameworks/"*.dyl
   fi
 done
 
-# 6. Codesign Frameworks -> Executable -> App Bundle
-sign_bundle() {
-  local id="$1"
-  if compgen -G "$BUNDLE/Contents/Frameworks/*.dylib" >/dev/null; then
-    if [ "$id" = "-" ]; then
-      codesign --force --sign - "$BUNDLE/Contents/Frameworks/"*.dylib 2>/dev/null
-    else
-      codesign --force --timestamp=none --sign "$id" "$BUNDLE/Contents/Frameworks/"*.dylib 2>/dev/null
-    fi
-  fi
-  if [ "$id" = "-" ]; then
-    codesign --force --sign - "$BUNDLE/Contents/MacOS/$EXEC_NAME" 2>/dev/null
-    codesign --force --deep --sign - "$BUNDLE" 2>/dev/null
+# 6. Inside-out codesign WITHOUT --deep (Anomaly Hex & Spaceman pattern)
+sign_items() {
+  if [ "$IDENTITY" = "-" ]; then
+    codesign --force --sign - "$@" 2>/dev/null
   else
-    codesign --force --timestamp=none --sign "$id" "$BUNDLE/Contents/MacOS/$EXEC_NAME" 2>/dev/null
-    codesign --force --deep --timestamp=none --sign "$id" "$BUNDLE" 2>/dev/null
+    local kc_args=()
+    [ -n "${SIGN_KEYCHAIN:-}" ] && kc_args=(--keychain "$SIGN_KEYCHAIN")
+    codesign --force --timestamp=none "${kc_args[@]}" --sign "$IDENTITY" "$@" 2>/dev/null
   fi
 }
 
+sign_bundle() {
+  if compgen -G "$BUNDLE/Contents/Frameworks/*.dylib" >/dev/null; then
+    # Sign all bundled dylibs in one codesign invocation (10x faster than 86 sequential spawns)
+    sign_items "$BUNDLE/Contents/Frameworks/"*.dylib
+  fi
+  local dr_args=()
+  if [ "$SIGN_IS_SELF_SIGNED" = 1 ]; then
+    # Self-signed local cert: pin exact leaf SHA-1 so Designated Requirement is
+    # 100% permanent across every rebuild (macOS TCC never invalidates on update!)
+    dr_args=(--requirements "=designated => identifier \"$BUNDLE_ID\" and certificate leaf = H\"$IDENTITY\"")
+  fi
+  sign_items --identifier "$BUNDLE_ID" "${dr_args[@]}" "$BUNDLE/Contents/MacOS/$EXEC_NAME"
+  sign_items --identifier "$BUNDLE_ID" "${dr_args[@]}" "$BUNDLE"
+}
+
 echo "==> Signing $APP_NAME.app (identity: $IDENTITY)..."
-sign_bundle "$IDENTITY"
+sign_bundle
 codesign --verify --deep --strict --verbose=2 "$BUNDLE"
 echo "==> Built: $BUNDLE ($(du -sh "$BUNDLE" | awk '{print $1}'))"
 
-# 7. Optional --install -> atomic swap into /Applications (or ~/Applications if not writable) + CLI symlink
+# 7. Optional --install -> rollback-safe swap into ~/Applications (or /Applications) + CLI symlink
 if [ "$DO_INSTALL" = 1 ]; then
   if [ -n "${MANGO_INSTALL_DIR:-}" ]; then
     INSTALL_DIR="$MANGO_INSTALL_DIR"
-  elif [ -w "/Applications" ]; then
-    INSTALL_DIR="/Applications"
-  else
+  elif [ -d "$HOME/Applications/$APP_NAME.app" ] || [ ! -w "/Applications" ]; then
     INSTALL_DIR="$HOME/Applications"
+  else
+    INSTALL_DIR="/Applications"
   fi
   mkdir -p "$INSTALL_DIR"
   INSTALLED="$INSTALL_DIR/$APP_NAME.app"
   STAGED="$INSTALL_DIR/.$APP_NAME.app.installing"
+  BACKUP="$INSTALL_DIR/.$APP_NAME.app.previous"
 
   if [ -e "$INSTALLED" ] || [ -L "$INSTALLED" ]; then
     EXISTING_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$INSTALLED/Contents/Info.plist" 2>/dev/null || true)"
@@ -262,33 +300,40 @@ if [ "$DO_INSTALL" = 1 ]; then
   fi
 
   echo "==> Installing to $INSTALLED..."
-  rm -rf "$STAGED"
-  /usr/bin/ditto "$BUNDLE" "$STAGED"
-
-  if pgrep -f "$INSTALLED/Contents/MacOS/$EXEC_NAME" >/dev/null 2>&1; then
-    pkill -TERM -f "$INSTALLED/Contents/MacOS/$EXEC_NAME" || true
-    for _ in $(seq 1 20); do
-      pgrep -f "$INSTALLED/Contents/MacOS/$EXEC_NAME" >/dev/null 2>&1 || break
-      sleep 0.25
-    done
+  # Ask any running Mango to quit cleanly before swap
+  if [ "$TEST_BUILD" = 0 ] && [ -x "$HOME/.local/bin/mango" ]; then
+    "$HOME/.local/bin/mango" quit >/dev/null 2>&1 || true
   fi
+  pkill -TERM -f "/$APP_NAME.app/Contents/MacOS/$EXEC_NAME" 2>/dev/null || true
+  sleep 0.3
 
-  rm -rf "$INSTALLED"
-  mv "$STAGED" "$INSTALLED"
-  touch "$INSTALLED"
+  rm -rf "$STAGED" "$BACKUP"
+  ditto "$BUNDLE" "$STAGED"
+  codesign --verify --deep --strict "$STAGED" >/dev/null
 
-  # Sync icons to ~/.cache/mango/icons so CLI/dev runs also show the Mango logo
-  mkdir -p "$HOME/.cache/mango/icons"
-  for icon in logo_128.png menubar-idle@2x.png menubar-active@2x.png; do
-    [ -f "$ROOT/assets/$icon" ] && cp -f "$ROOT/assets/$icon" "$HOME/.cache/mango/icons/$icon"
-  done
+  if [ -e "$INSTALLED" ]; then
+    mv "$INSTALLED" "$BACKUP"
+  fi
+  if ! mv "$STAGED" "$INSTALLED"; then
+    [ -e "$BACKUP" ] && mv "$BACKUP" "$INSTALLED"
+    echo "error: failed swapping $STAGED into $INSTALLED (rolled back)" >&2
+    exit 1
+  fi
+  rm -rf "$BACKUP"
 
-  mkdir -p "$HOME/.local/bin"
-  ln -sf "$INSTALLED/Contents/MacOS/$EXEC_NAME" "$HOME/.local/bin/$EXEC_NAME"
+  # Remove stale legacy app/symlink if present
+  rm -rf "$HOME/Applications/NoramlManga.app" "$HOME/.local/bin/noramlmanga"
+
+  if [ "$TEST_BUILD" = 0 ]; then
+    mkdir -p "$HOME/.local/bin"
+    ln -sfn "$INSTALLED/Contents/MacOS/$EXEC_NAME" "$HOME/.local/bin/$EXEC_NAME"
+    echo "==> CLI symlink: $HOME/.local/bin/$EXEC_NAME -> $INSTALLED/Contents/MacOS/$EXEC_NAME"
+  fi
   echo "==> Installed: $INSTALLED"
-  echo "==> CLI symlink: $HOME/.local/bin/$EXEC_NAME -> $INSTALLED/Contents/MacOS/$EXEC_NAME"
+fi
 
-  if [ "$DO_OPEN" = 1 ]; then
-    /usr/bin/open "$INSTALLED"
-  fi
+if [ "$DO_OPEN" = 1 ]; then
+  TARGET="${INSTALLED:-$BUNDLE}"
+  echo "==> Launching $TARGET..."
+  open "$TARGET"
 fi

@@ -77,20 +77,19 @@ pub fn prep_imagenet_square(img: image.Image, size: u32) -> Vec<f32> {
     out
 }
 
-/// Aspect-preserving gray (114) anti-aliased letterbox NCHW f32 tensor in [0, 1] for YOLO detectors.
-pub fn prep_yolo_letterbox(img: image.Image, size: u32) -> LetterboxTensor {
+/// Aspect-preserving gray (114) anti-aliased letterbox NCHW f32 tensor in [0, 1] for arbitrary (dst_w, dst_h).
+pub fn prep_yolo_letterbox_wh(img: image.Image, dst_w: u32, dst_h: u32) -> LetterboxTensor {
     let w = img.w
     let h = img.h
-    let sz_f = size.to_f32()
-    let scale = std.f32.min(sz_f / w.to_f32(), sz_f / h.to_f32())
+    let scale = std.f32.min(dst_w.to_f32() / w.to_f32(), dst_h.to_f32() / h.to_f32())
     let nw = std.f32.round(w.to_f32() * scale).to_u32()
     let nh = std.f32.round(h.to_f32() * scale).to_u32()
-    let dx_u = (size - nw) / 2
-    let dy_u = (size - nh) / 2
+    let dx_u = (dst_w - nw) / 2
+    let dy_u = (dst_h - nh) / 2
     let dx = dx_u.to_f32()
     let dy = dy_u.to_f32()
 
-    let plane = size.to_u64() * size.to_u64()
+    let plane = dst_w.to_u64() * dst_h.to_u64()
     let pad_val: f32 = 114.0 / 255.0
     let out: Vec<f32> = Vec.filled(plane * 3, pad_val)
     let inv_scale = 1.0 / scale
@@ -100,7 +99,7 @@ pub fn prep_yolo_letterbox(img: image.Image, size: u32) -> LetterboxTensor {
     for y in 0..nh {
         let sy0 = y.to_f32() * inv_scale
         let sy1 = (y + 1).to_f32() * inv_scale
-        let dst_y = (dy_u + y).to_u64() * size.to_u64()
+        let dst_y = (dy_u + y).to_u64() * dst_w.to_u64()
         for x in 0..nw {
             let sx0 = x.to_f32() * inv_scale
             let sx1 = (x + 1).to_f32() * inv_scale
@@ -111,7 +110,12 @@ pub fn prep_yolo_letterbox(img: image.Image, size: u32) -> LetterboxTensor {
             out[plane * 2 + idx] = rgb.2 * inv255
         }
     }
-    LetterboxTensor { data: move out, scale, dx, dy, size }
+    LetterboxTensor { data: move out, scale, dx, dy, size: dst_w }
+}
+
+/// Aspect-preserving gray (114) anti-aliased letterbox NCHW f32 tensor in [0, 1] for YOLO detectors.
+pub fn prep_yolo_letterbox(img: image.Image, size: u32) -> LetterboxTensor {
+    prep_yolo_letterbox_wh(img, size, size)
 }
 
 /// Anti-aliased resize to [0, 1] NCHW f32 tensor for RT-DETR bubble detector (`ogkalu`).

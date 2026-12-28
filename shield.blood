@@ -1,12 +1,26 @@
 namespace noramlmanga
 
-/// Native OS permissions, menu bar tray, Dock visibility, and LaunchAgent bridge (`c/shield_macos.m` / `c/shield_linux.c`).
+/// Native OS permissions, recovery, single-instance IPC, menu bar tray, Dock visibility,
+/// and LaunchAgent bridge (`c/shield_macos.m` / `c/shield_linux.c`).
 pub extern service ShieldSys {
+    fn probe_screen_permission() -> i32 = "shield_probe_screen_permission";
+    fn probe_screen_access_cli() -> i32 = "shield_probe_screen_access_cli";
     fn has_screen_permission() -> i32 = "shield_has_screen_permission";
     fn request_screen_permission() -> i32 = "shield_request_screen_permission";
     fn open_screen_settings() -> i32 = "shield_open_screen_settings";
+    fn reset_screen_permission() -> i32 = "shield_reset_screen_permission";
+    fn relaunch_app() -> i32 = "shield_relaunch_app";
+    fn bundle_resource_path(rel_path: std.ffi.CStr, @ptr mut buf: [u8], cap: u64) -> u64 = "shield_bundle_resource_path";
+    fn signing_status(@ptr mut buf: [u8], cap: u64) -> i32 = "shield_signing_status";
     fn set_launch_at_login(enabled: i32, app_exec_path: Option<std.ffi.CStr>) -> i32 = "shield_set_launch_at_login";
     fn get_launch_at_login() -> i32 = "shield_get_launch_at_login";
+
+    fn acquire_instance_lock() -> i32 = "shield_acquire_instance_lock";
+    fn release_instance_lock() -> () = "shield_release_instance_lock";
+    fn ipc_start() -> i32 = "shield_ipc_start";
+    fn ipc_stop() -> () = "shield_ipc_stop";
+    fn ipc_set_status_json(json: std.ffi.CStr) -> () = "shield_ipc_set_status_json";
+    fn ipc_send_command(cmd: std.ffi.CStr, @ptr mut resp_buf: [u8], resp_cap: u64) -> i32 = "shield_ipc_send_command";
 
     fn tray_init() -> i32 = "shield_tray_init";
     fn tray_set_state(active: i32, paused: i32, regions_count: u64) -> () = "shield_tray_set_state";
@@ -20,6 +34,7 @@ pub extern service ShieldSys {
 
 /// Mango v0.3 High-Performance Background Shield Engine (`c/mango_engine_macos.m` / `c/mango_engine_linux.c`):
 ///   - Persistent zero-copy SCStream (0% idle CPU when screen unchanged)
+///   - Sleep/wake/screen-lock resilience + display hotplug debounced recovery
 ///   - 0.23 ms vDSP anchor-keyframe 1D multi-strip scroll-delta tracker
 ///   - 120 Hz GPU CABackdropLayer + CALayer superellipse mask translation
 ///   - Async 100%-ANE 5-model cascade with Delta-Y inflight latency compensation & male-chest veto
@@ -49,7 +64,9 @@ pub extern service MangoEngineSys {
         scroll_tracking: i32,
         scroll_guard: i32,
         strict_seinen: i32,
-        cadence_ms: i32
+        cadence_ms: i32,
+        panel_det_thresh: f32,
+        scroll_guard_hold_ms: i32
     ) -> () = "mango_engine_configure";
     fn set_ignored_apps(newline_separated_ids: std.ffi.CStr) -> () = "mango_engine_set_ignored_apps";
     fn telemetry(
@@ -70,13 +87,31 @@ pub extern service MangoEngineSys {
         @ptr mut bundle_buf: [u8],
         bundle_cap: u64
     ) -> u64 = "mango_engine_active_app";
+    fn last_external_app(
+        @ptr mut name_buf: [u8],
+        name_cap: u64,
+        @ptr mut bundle_buf: [u8],
+        bundle_cap: u64
+    ) -> u64 = "mango_engine_last_external_app";
+    fn last_error(
+        mut out_code: i32,
+        @ptr mut buf: [u8],
+        cap: u64
+    ) -> u64 = "mango_engine_last_error";
 }
+
+pub const PERM_STATE_OFF: i32 = 0i32
+pub const PERM_STATE_NEEDS_RESTART: i32 = 1i32
+pub const PERM_STATE_ALLOWED: i32 = 2i32
 
 pub const TRAY_ACTION_NONE: i32 = 0i32
 pub const TRAY_ACTION_OPEN_WINDOW: i32 = 1i32
 pub const TRAY_ACTION_TOGGLE_PROTECTION: i32 = 2i32
 pub const TRAY_ACTION_PAUSE_5M: i32 = 3i32
 pub const TRAY_ACTION_QUIT: i32 = 4i32
+pub const TRAY_ACTION_APP_ACTIVATED: i32 = 5i32
+pub const TRAY_ACTION_RESUME: i32 = 6i32
+pub const TRAY_ACTION_HIDE_WINDOW: i32 = 7i32
 
 @derive(Copy, Show)
 pub struct EngineTelemetry {
@@ -90,6 +125,61 @@ pub struct EngineTelemetry {
     pub models_ready: bool = false
     pub app_ignored: bool = false
     pub stream_running: bool = false
+}
+
+pub fn shield_resolve_resource_path(rel_path: str) -> str needs { ShieldSys } {
+    provide { std.mem.Arena } {
+        let crel = std.ffi.CStr.from_str(rel_path) catch {
+            std.Malformed { .. } => return ""
+        }
+        let buf: Vec<u8> = Vec.filled(1024u64, 0u8)
+        let cap = buf.len()
+        let n = ShieldSys.bundle_resource_path(crel, mut buf.view_of_mut(), cap)
+        if n == 0u64 {
+            return ""
+        }
+        std.text.from_utf8_slice(buf.view_of()[0..n]) ?? ""
+    }
+}
+
+pub fn shield_read_signing_status() -> (i32, str) needs { ShieldSys } {
+    let buf: Vec<u8> = Vec.filled(512u64, 0u8)
+    let cap = buf.len()
+    let st = ShieldSys.signing_status(mut buf.view_of_mut(), cap)
+    let nlen = for i in 0..cap { if buf[i] == 0u8 { break i } } else { cap }
+    let msg = if nlen > 0u64 {
+        std.text.from_utf8_slice(buf.view_of()[0..nlen]) catch { std.Malformed { .. } => "unknown" }
+    } else {
+        "unknown"
+    }
+    (st, move msg)
+}
+
+pub fn shield_ipc_publish_status(json: str) needs { ShieldSys } {
+    provide { std.mem.Arena } {
+        let cstr = std.ffi.CStr.from_str(json) catch {
+            std.Malformed { .. } => return
+        }
+        ShieldSys.ipc_set_status_json(cstr)
+    }
+}
+
+pub fn shield_ipc_call(cmd: str) -> (i32, str) needs { ShieldSys } {
+    provide { std.mem.Arena } {
+        let ccmd = std.ffi.CStr.from_str(cmd) catch {
+            std.Malformed { .. } => return (-1i32, "")
+        }
+        let resp: Vec<u8> = Vec.filled(4096u64, 0u8)
+        let rcap = resp.len()
+        let rc = ShieldSys.ipc_send_command(ccmd, mut resp.view_of_mut(), rcap)
+        let nlen = for i in 0..rcap { if resp[i] == 0u8 { break i } } else { rcap }
+        let body = if nlen > 0u64 {
+            std.text.from_utf8_slice(resp.view_of()[0..nlen]) ?? ""
+        } else {
+            ""
+        }
+        (rc, move body)
+    }
 }
 
 pub fn mango_start_engine(models_dir: str, compute_mode: i32, threads: i32) -> i32 needs { MangoEngineSys } {
@@ -110,27 +200,29 @@ pub fn mango_reload_engine_models(models_dir: str, compute_mode: i32, threads: i
     }
 }
 
-pub fn mango_push_engine_config(cfg: AppConfig, paused: bool) needs { MangoEngineSys } {
+pub fn mango_push_engine_config(config: AppConfig, paused: bool) needs { MangoEngineSys } {
     MangoEngineSys.configure(
-        if cfg.protection.enabled { 1i32 } else { 0i32 },
+        if config.protection.enabled { 1i32 } else { 0i32 },
         if paused { 1i32 } else { 0i32 },
-        cfg.protection.display_mode.to_i32(),
-        cfg.blur.style.to_shield_mode(),
-        cfg.blur.radius.to_i32(),
-        cfg.blur.feather_px.to_i32(),
-        cfg.blur.padding_px,
-        cfg.blur.mosaic_block_size.to_i32(),
-        cfg.blur.dim_opacity,
-        if cfg.blur.debug_boxes { 1i32 } else { 0i32 },
-        cfg.detection.gate_thresh,
-        cfg.detection.det_thresh,
-        cfg.detection.parts.to_mask(),
-        cfg.detection.shields.to_mask(),
-        if cfg.detection.male_chest_veto { 1i32 } else { 0i32 },
-        if cfg.protection.scroll_tracking { 1i32 } else { 0i32 },
-        if cfg.protection.scroll_guard { 1i32 } else { 0i32 },
-        if cfg.detection.strict_seinen_fallback { 1i32 } else { 0i32 },
-        cfg.system.cadence.interval_ms().to_i32()
+        config.protection.display_mode.to_i32(),
+        config.blur.style.to_shield_mode(),
+        config.blur.radius.to_i32(),
+        config.blur.feather_px.to_i32(),
+        config.blur.padding_px,
+        config.blur.mosaic_block_size.to_i32(),
+        config.blur.dim_opacity,
+        if config.blur.debug_boxes { 1i32 } else { 0i32 },
+        config.detection.gate_thresh,
+        config.detection.det_thresh,
+        config.detection.parts.to_mask(),
+        config.detection.shields.to_mask(),
+        if config.detection.male_chest_veto { 1i32 } else { 0i32 },
+        if config.protection.scroll_tracking { 1i32 } else { 0i32 },
+        if config.protection.scroll_guard { 1i32 } else { 0i32 },
+        if config.detection.strict_seinen_fallback { 1i32 } else { 0i32 },
+        config.system.cadence.interval_ms().to_i32(),
+        config.detection.panel_det_thresh,
+        config.protection.scroll_guard_hold_ms.to_i32()
     )
 }
 
@@ -192,4 +284,38 @@ pub fn mango_read_active_app() -> (str, str) needs { MangoEngineSys } {
         ""
     }
     (move nm, move bid)
+}
+
+pub fn mango_read_last_external_app() -> (str, str) needs { MangoEngineSys } {
+    let name_buf: Vec<u8> = Vec.filled(256u64, 0u8)
+    let bundle_buf: Vec<u8> = Vec.filled(256u64, 0u8)
+    let ncap = name_buf.len()
+    let bcap = bundle_buf.len()
+    let _ = MangoEngineSys.last_external_app(mut name_buf.view_of_mut(), ncap, mut bundle_buf.view_of_mut(), bcap)
+    let nlen = for i in 0..ncap { if name_buf[i] == 0u8 { break i } } else { ncap }
+    let blen = for i in 0..bcap { if bundle_buf[i] == 0u8 { break i } } else { bcap }
+    let nm = if nlen > 0u64 {
+        std.text.from_utf8_slice(name_buf.view_of()[0..nlen]) ?? ""
+    } else {
+        ""
+    }
+    let bid = if blen > 0u64 {
+        std.text.from_utf8_slice(bundle_buf.view_of()[0..blen]) ?? ""
+    } else {
+        ""
+    }
+    (move nm, move bid)
+}
+
+pub fn mango_read_last_error() -> (i32, str) needs { MangoEngineSys } {
+    let code: i32 = 0i32
+    let buf: Vec<u8> = Vec.filled(256u64, 0u8)
+    let cap = buf.len()
+    let n = MangoEngineSys.last_error(mut code, mut buf.view_of_mut(), cap)
+    let msg = if n > 0u64 {
+        std.text.from_utf8_slice(buf.view_of()[0..n]) ?? ""
+    } else {
+        ""
+    }
+    (code, move msg)
 }

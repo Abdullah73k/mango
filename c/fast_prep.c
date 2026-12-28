@@ -422,6 +422,100 @@ static int32_t vimage_scale_to_nchw_f32(
 }
 #endif
 
+#if MANGO_USE_NEON
+/* Single-pass NEON bilinear downscale -> NCHW FP32 [0, 1] (zero intermediate buffer, zero Lanczos3 sinf!) */
+static void neon_bilinear_to_nchw_f32(
+    const uint8_t *src,
+    uint32_t       src_w,
+    uint32_t       src_h,
+    uint32_t       src_stride_bytes,
+    int32_t        is_bgra,
+    uint32_t       dst_w,
+    uint32_t       dst_h,
+    uint32_t       dx,
+    uint32_t       dy,
+    uint32_t       nw,
+    uint32_t       nh,
+    float         *out_nchw
+) {
+    size_t plane = (size_t)dst_w * (size_t)dst_h;
+    float *c0_base = out_nchw + (is_bgra ? (2u * plane) : 0u);
+    float *c1_base = out_nchw + plane;
+    float *c2_base = out_nchw + (is_bgra ? 0u : (2u * plane));
+
+    const int32_t step_x = (int32_t)(((uint64_t)src_w << 16u) / nw);
+    const int32_t step_y = (int32_t)(((uint64_t)src_h << 16u) / nh);
+    const int32_t max_x  = ((int32_t)src_w - 1) << 16;
+    const int32_t max_y  = ((int32_t)src_h - 1) << 16;
+
+    uint32_t x0_tbl[640], x1_tbl[640];
+    uint16_t fx_tbl[640];
+    for (uint32_t x = 0u; x < nw; x++) {
+        int32_t sx = (int32_t)(((int64_t)x * step_x) + (step_x >> 1) - 32768);
+        if (sx < 0) sx = 0;
+        if (sx > max_x) sx = max_x;
+        uint32_t ix = (uint32_t)(sx >> 16);
+        x0_tbl[x] = ix * 4u;
+        x1_tbl[x] = ((ix + 1u < src_w) ? (ix + 1u) : ix) * 4u;
+        fx_tbl[x] = (uint16_t)((sx >> 9) & 0x7F);
+    }
+
+    const float kScale = 1.0f / (255.0f * 16384.0f);
+    const float32x4_t vscale = vdupq_n_f32(kScale);
+
+    for (uint32_t y = 0u; y < nh; y++) {
+        int32_t sy = (int32_t)(((int64_t)y * step_y) + (step_y >> 1) - 32768);
+        if (sy < 0) sy = 0;
+        if (sy > max_y) sy = max_y;
+        uint32_t iy = (uint32_t)(sy >> 16);
+        uint32_t iy1 = (iy + 1u < src_h) ? (iy + 1u) : iy;
+        uint16_t fy  = (uint16_t)((sy >> 9) & 0x7F);
+        uint16_t ify = (uint16_t)(128u - fy);
+
+        const uint8_t *r0 = src + (size_t)iy  * (size_t)src_stride_bytes;
+        const uint8_t *r1 = src + (size_t)iy1 * (size_t)src_stride_bytes;
+        size_t doff = (size_t)(dy + y) * (size_t)dst_w + (size_t)dx;
+        float *p0 = c0_base + doff, *p1 = c1_base + doff, *p2 = c2_base + doff;
+
+        uint32_t x = 0u;
+        for (; x + 4u <= nw; x += 4u) {
+            uint32_t a0[4], a1[4], a2[4];
+            for (int k = 0; k < 4; k++) {
+                uint32_t ox0 = x0_tbl[x + (uint32_t)k], ox1 = x1_tbl[x + (uint32_t)k];
+                uint32_t fx = fx_tbl[x + (uint32_t)k], ifx = 128u - fx;
+                uint32_t w00 = ifx * ify, w01 = fx * ify, w10 = ifx * fy, w11 = fx * fy;
+                uint32_t u00, u01, u10, u11;
+                memcpy(&u00, r0 + ox0, 4u); memcpy(&u01, r0 + ox1, 4u);
+                memcpy(&u10, r1 + ox0, 4u); memcpy(&u11, r1 + ox1, 4u);
+                uint32x2_t pair0 = { u00, u01 };
+                uint32x2_t pair1 = { u10, u11 };
+                uint16x8_t q0 = vmovl_u8(vreinterpret_u8_u32(pair0));
+                uint16x8_t q1 = vmovl_u8(vreinterpret_u8_u32(pair1));
+                uint32x4_t acc = vmulq_n_u32(vmovl_u16(vget_low_u16(q0)), w00);
+                acc = vmlaq_n_u32(acc, vmovl_u16(vget_high_u16(q0)), w01);
+                acc = vmlaq_n_u32(acc, vmovl_u16(vget_low_u16(q1)),  w10);
+                acc = vmlaq_n_u32(acc, vmovl_u16(vget_high_u16(q1)), w11);
+                a0[k] = vgetq_lane_u32(acc, 0);
+                a1[k] = vgetq_lane_u32(acc, 1);
+                a2[k] = vgetq_lane_u32(acc, 2);
+            }
+            vst1q_f32(p0 + x, vmulq_f32(vcvtq_f32_u32(vld1q_u32(a0)), vscale));
+            vst1q_f32(p1 + x, vmulq_f32(vcvtq_f32_u32(vld1q_u32(a1)), vscale));
+            vst1q_f32(p2 + x, vmulq_f32(vcvtq_f32_u32(vld1q_u32(a2)), vscale));
+        }
+        for (; x < nw; x++) {
+            uint32_t ox0 = x0_tbl[x], ox1 = x1_tbl[x];
+            uint32_t fx = fx_tbl[x], ifx = 128u - fx;
+            uint32_t w00 = ifx * ify, w01 = fx * ify, w10 = ifx * fy, w11 = fx * fy;
+            const uint8_t *q00 = r0 + ox0, *q01 = r0 + ox1, *q10 = r1 + ox0, *q11 = r1 + ox1;
+            p0[x] = (float)(q00[0]*w00 + q01[0]*w01 + q10[0]*w10 + q11[0]*w11) * kScale;
+            p1[x] = (float)(q00[1]*w00 + q01[1]*w01 + q10[1]*w10 + q11[1]*w11) * kScale;
+            p2[x] = (float)(q00[2]*w00 + q01[2]*w01 + q10[2]*w10 + q11[2]*w11) * kScale;
+        }
+    }
+}
+#endif
+
 /* ============================================================================
  * Public Preprocessors
  * ============================================================================ */
@@ -465,6 +559,17 @@ int32_t fast_prep_imagenet_square(
                                    dst_size, dst_size, dx, dy, nw, nh, out_nchw);
         return 0;
     }
+
+#if MANGO_USE_NEON
+    if (nw <= 640u && src_w <= 1280u && src_h <= 1280u) {
+        (void)scratch;
+        neon_bilinear_to_nchw_f32(
+            src, src_w, src_h, stride, is_bgra,
+            dst_size, dst_size, dx, dy, nw, nh, out_nchw
+        );
+        return 0;
+    }
+#endif
 
 #if MANGO_USE_ACCELERATE
     return vimage_scale_to_nchw_f32(

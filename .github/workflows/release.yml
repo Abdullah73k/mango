@@ -1,0 +1,168 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version override (e.g. 0.3.0)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "0.0.25"
+
+jobs:
+  release-macos-arm64:
+    runs-on: macos-15
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release version
+        id: meta
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${{ inputs.version }}" ]; then
+            ver="${{ inputs.version }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            ver="${GITHUB_REF#refs/tags/v}"
+          else
+            ver="$(awk -F'"' '/^[[:space:]]*version:/ { print $2; exit }' package.blood)"
+          fi
+          ver="${ver#v}"
+          pkg_ver="$(awk -F'"' '/^[[:space:]]*version:/ { print $2; exit }' package.blood)"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]] && [ "$ver" != "$pkg_ver" ]; then
+            echo "error: tag version ($ver) does not match package.blood ($pkg_ver)" >&2
+            exit 1
+          fi
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${ver}" >> "$GITHUB_OUTPUT"
+
+      - name: Install ONNX Runtime
+        run: brew install onnxruntime
+
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-macos-arm64-${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          ver="${BLOOD_VERSION}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          archive="blood-${ver}-macos-arm64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          (cd "$tmp" && grep "  ${archive}$" SHA256SUMS.txt > archive.sha256 && shasum -a 256 -c archive.sha256)
+          mkdir -p "$HOME/.blood/toolchains/v${ver}" "$HOME/.blood/bin"
+          tar -xzf "${tmp}/${archive}" -C "$HOME/.blood/toolchains/v${ver}"
+          ln -sfn "$HOME/.blood/toolchains/v${ver}/blood" "$HOME/.blood/bin/blood"
+
+      - name: Add Blood to PATH
+        run: echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Configure Apple Developer ID signing (optional)
+        id: signing
+        env:
+          CERT_P12_B64: ${{ secrets.APPLE_SIGNING_CERT_P12 }}
+          CERT_PASS: ${{ secrets.APPLE_SIGNING_CERT_PASS }}
+          SIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          NOTARY_KEY_P8_B64: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
+        run: |
+          set -euo pipefail
+          if [ -n "${CERT_P12_B64}" ] && [ -n "${CERT_PASS}" ] && [ -n "${SIGN_IDENTITY}" ]; then
+            kc="${RUNNER_TEMP}/mango-release.keychain-db"
+            kc_pass="$(openssl rand -hex 24)"
+            cert_path="${RUNNER_TEMP}/mango-cert.p12"
+            printf '%s' "${CERT_P12_B64}" | base64 --decode > "$cert_path"
+
+            security create-keychain -p "$kc_pass" "$kc"
+            security set-keychain-settings -lut 21600 "$kc"
+            security unlock-keychain -p "$kc_pass" "$kc"
+            security import "$cert_path" -k "$kc" -P "$CERT_PASS" -T /usr/bin/codesign -T /usr/bin/security
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pass" "$kc"
+            security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "keychain=${kc}" >> "$GITHUB_OUTPUT"
+            echo "identity=${SIGN_IDENTITY}" >> "$GITHUB_OUTPUT"
+            rm -f "$cert_path"
+
+            if [ -n "${NOTARY_KEY_P8_B64}" ] && [ -n "${NOTARY_KEY_ID}" ] && [ -n "${NOTARY_ISSUER}" ]; then
+              key_path="${RUNNER_TEMP}/notary-key.p8"
+              printf '%s' "${NOTARY_KEY_P8_B64}" | base64 --decode > "$key_path"
+              chmod 600 "$key_path"
+              echo "notarize=true" >> "$GITHUB_OUTPUT"
+              echo "notary_key=${key_path}" >> "$GITHUB_OUTPUT"
+            else
+              echo "notarize=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "Apple Developer ID secrets not configured; building ad-hoc signed artifact."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "notarize=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build and package macOS release
+        env:
+          MANGO_VERSION: ${{ steps.meta.outputs.version }}
+          MANGO_SIGN_IDENTITY: ${{ steps.signing.outputs.signed == 'true' && steps.signing.outputs.identity || '-' }}
+          MANGO_SIGN_KEYCHAIN: ${{ steps.signing.outputs.signed == 'true' && steps.signing.outputs.keychain || '' }}
+          MANGO_NOTARY_KEY: ${{ steps.signing.outputs.notarize == 'true' && steps.signing.outputs.notary_key || '' }}
+          MANGO_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          MANGO_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
+        run: |
+          set -euo pipefail
+          args=(--out-dir dist/release)
+          if [ "${{ steps.signing.outputs.notarize }}" = "true" ]; then
+            args+=(--notarize)
+          fi
+          ./scripts/release-macos.sh "${args[@]}"
+
+      - name: Clean up temporary signing credentials
+        if: always()
+        run: |
+          rm -f "${RUNNER_TEMP}/mango-cert.p12" "${RUNNER_TEMP}/notary-key.p8"
+          if [ -f "${RUNNER_TEMP}/mango-release.keychain-db" ]; then
+            security delete-keychain "${RUNNER_TEMP}/mango-release.keychain-db" || true
+          fi
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mango-${{ steps.meta.outputs.version }}-macos-arm64
+          path: |
+            dist/release/Mango-${{ steps.meta.outputs.version }}-macos-arm64.zip
+            dist/release/Mango-${{ steps.meta.outputs.version }}-macos-arm64.dmg
+            dist/release/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Mango ${{ steps.meta.outputs.version }}
+          generate_release_notes: true
+          files: |
+            dist/release/Mango-${{ steps.meta.outputs.version }}-macos-arm64.zip
+            dist/release/Mango-${{ steps.meta.outputs.version }}-macos-arm64.dmg
+            dist/release/SHA256SUMS.txt

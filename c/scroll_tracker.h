@@ -47,12 +47,12 @@ typedef struct ScrollEstimate {
 } ScrollEstimate;
 
 typedef struct ScrollTrackerConfig {
-    float    trigger_dy_px;     /* Accumulated vertical shift triggering ONNX (default 140 px) */
-    float    trigger_dx_px;     /* Accumulated horizontal shift triggering ONNX (default 140 px) */
-    double   settle_ms;         /* Stationary time before full-frame settle scan (default 70 ms) */
+    float    trigger_dy_px;     /* Accumulated vertical shift triggering ONNX (default 36 px) */
+    float    trigger_dx_px;     /* Accumulated horizontal shift triggering ONNX (default 48 px) */
+    double   settle_ms;         /* Stationary time before full-frame settle scan (default 65 ms) */
     float    offscreen_margin;  /* Hysteresis margin before dropping exited boxes (default 32 px) */
-    float    lead_pad_gain_s;   /* Velocity-adaptive leading-edge pad gain in seconds (default 0.022) */
-    float    lead_pad_max_px;   /* Max asymmetric leading-edge pad (default 28 px) */
+    float    lead_pad_gain_s;   /* Velocity-adaptive leading-edge pad gain in seconds (default 0.016) */
+    float    lead_pad_max_px;   /* Max asymmetric leading-edge pad (default 14 px) */
     int32_t  grace_frames;      /* Missed-detection grace frames before clearing active box (default 3) */
     float    iou_merge_thresh;  /* IoU threshold for box association (default 0.30) */
     float    ema_new_weight;    /* EMA weight for newly confirmed detections (default 0.75) */
@@ -79,6 +79,9 @@ typedef struct ScrollBoxState {
     float     accum_dy_since_scan;
     float     vx_px_s;
     float     vy_px_s;
+    float     ax_px_s2;
+    float     ay_px_s2;
+    int32_t   fast_cut_grace;
 
     double    last_frame_ms;
     double    last_motion_ms;

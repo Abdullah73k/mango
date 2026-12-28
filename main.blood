@@ -1,5 +1,34 @@
 namespace noramlmanga
 
+@derive(std.Json)
+priv struct OfflineStatus {
+    version: u32
+    running: bool
+    screen_permission: str
+    models_ready: bool
+}
+
+@derive(std.Json)
+priv struct DoctorCheck {
+    name: str
+    status: str
+    detail: str
+    fix: str
+}
+
+@derive(std.Json)
+priv struct DoctorReport {
+    version: u32
+    ok: bool
+    checks: Vec<DoctorCheck>
+}
+
+priv struct ModelChecklist {
+    found: u64
+    core_ok: bool
+    missing: Vec<str>
+}
+
 priv fn is_manga_image(name: str) -> bool {
     name.ends_with(".webp") || name.ends_with(".WEBP") ||
     name.ends_with(".png") || name.ends_with(".PNG") ||
@@ -17,16 +46,26 @@ priv fn replace_ext_jpg(name: str) -> str {
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(
-        "Mango v0.3 — ultra-fast native cross-platform manga explicit-region blur shield (Blood v0.0.25)\n\n"
+        "Mango 0.3.0 — ultra-fast native cross-platform manga explicit-region blur shield (Blood v0.0.25)\n\n"
     )?
     std.sys.Stdio.write_out("Usage:\n")?
     std.sys.Stdio.write_out("  mango                                 Launch native desktop shield & settings UI\n")?
+    std.sys.Stdio.write_out("  mango status [--json]                 Show running shield status (exit 3 if stopped)\n")?
+    std.sys.Stdio.write_out("  mango doctor [--json]                 Verify signing, permissions, models, IPC & config\n")?
+    std.sys.Stdio.write_out("  mango open                            Bring the Mango window to the front\n")?
+    std.sys.Stdio.write_out("  mango hide                            Tuck the Mango window into the menu bar\n")?
+    std.sys.Stdio.write_out("  mango toggle                          Toggle live protection on/off\n")?
+    std.sys.Stdio.write_out("  mango pause [minutes]                 Pause protection (default 5 min)\n")?
+    std.sys.Stdio.write_out("  mango resume                          Resume protection immediately\n")?
+    std.sys.Stdio.write_out("  mango quit                            Quit the running Mango instance\n")?
     std.sys.Stdio.write_out("  mango blur <in_img> <out_img> [opts]  Blur a single manga image file\n")?
     std.sys.Stdio.write_out("  mango scan <in_dir> [--out DIR]       Batch-scan a manga chapter folder\n")?
-    std.sys.Stdio.write_out("  mango qa-render <out_dir>             Render Retina 2x headless UI QA screenshots\n\n")?
+    std.sys.Stdio.write_out("  mango qa-render <out_dir>             Render Retina 2x headless UI QA screenshots\n")?
+    std.sys.Stdio.write_out("  mango --probe-screen-access           Probe live Screen Recording permission (exit 0x40|g)\n")?
+    std.sys.Stdio.write_out("  mango --version | -V | version        Print version and exit\n\n")?
     std.sys.Stdio.write_out("Options:\n")?
     std.sys.Stdio.write_out("  --models DIR          Models directory (default: ~/.cache/mango/models)\n")?
-    std.sys.Stdio.write_out("  --gate F              Stage-0 gatekeeper threshold (default: 0.35)\n")?
+    std.sys.Stdio.write_out("  --gate F              Stage-0 gatekeeper threshold (default: 0.15)\n")?
     std.sys.Stdio.write_out("  --thresh F            Stage-1 explicit detection threshold (default: 0.45)\n")?
     std.sys.Stdio.write_out("  --panel-thresh F      Panel-crop refinement threshold (default: 0.34)\n")?
     std.sys.Stdio.write_out("  --style NAME          gaussian | steam | mosaic | dim (default: gaussian)\n")?
@@ -84,6 +123,397 @@ priv fn write_line(s: str) needs { std.sys.Stdio } {
     std.sys.Stdio.write_out(s) catch {
         e => std.sys.Stdio.eprintln("stdout error: $e")
     }
+}
+
+priv fn read_cstr_buf(buf: [u8]) -> str {
+    let cap = buf.len()
+    let len = for i in 0..cap { if buf[i] == 0u8 { break i } } else { cap }
+    if len == 0u64 { return "" }
+    std.text.from_utf8_slice(buf[0..len]) ?? ""
+}
+
+priv fn send_ipc(cmd: str) -> (i32, str) needs { ShieldSys } {
+    provide { std.mem.Arena } {
+        let ccmd = std.ffi.CStr.from_str(cmd) catch {
+            std.Malformed { .. } => return (-1i32, "")
+        }
+        let resp_buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+        let cap = resp_buf.len()
+        let rc = ShieldSys.ipc_send_command(ccmd, mut resp_buf.view_of_mut(), cap)
+        let body = read_cstr_buf(resp_buf.view_of())
+        (rc, move body)
+    }
+}
+
+priv fn permission_slug(code: i32) -> str {
+    match code {
+        2i32 => "allowed"
+        1i32 => "needs_restart"
+        _ => "off"
+    }
+}
+
+priv fn permission_label(code: i32) -> str {
+    match code {
+        2i32 => "Allowed"
+        1i32 => "Needs Restart"
+        _ => "Off"
+    }
+}
+
+priv fn has_any_model(dir: str, candidates: [str]) -> bool needs { std.sys.Fs } {
+    for i in 0..candidates.len() {
+        let p = std.path.join(dir, candidates[i])
+        let ok = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn inspect_models(dir: str) -> ModelChecklist needs { std.sys.Fs } {
+    let gate_cands: [str; 4] = [
+        "anime_rating_mnv3_v1_384_static_fp16.onnx",
+        "anime_dbrating_mnv3_static_fp16.onnx",
+        "anime_rating_mnv3_v1.onnx",
+        "anime_dbrating_mnv3.onnx"
+    ]
+    let booru_cands: [str; 4] = [
+        "booru_yolov11m_aa24_640_static_fp16.onnx",
+        "booru_yolov8s_aa11_static_fp16.onnx",
+        "booru_yolov11m_aa24.onnx",
+        "booru_yolov8s_aa11.onnx"
+    ]
+    let nm_cands: [str; 2] = [
+        "nevermore_v2_big_640_static_fp16.onnx",
+        "nevermore_v2_big_640_fp16.onnx"
+    ]
+    let bal_cands: [str; 2] = [
+        "marco_balloon_v8n_480_static_fp16.onnx",
+        "marco_balloon_v8n_480.onnx"
+    ]
+    let m109_cands: [str; 2] = [
+        "manga109_yolo11n_static_fp16.onnx",
+        "manga109_yolo11n.onnx"
+    ]
+
+    let missing: Vec<str> = []
+    let found: u64 = 0u64
+
+    let has_gate = has_any_model(dir, gate_cands)
+    if has_gate { found += 1u64 } else { missing.push("anime_rating") }
+
+    let has_booru = has_any_model(dir, booru_cands)
+    if has_booru { found += 1u64 } else { missing.push("booru_yolo") }
+
+    let has_nm = has_any_model(dir, nm_cands)
+    if has_nm { found += 1u64 } else { missing.push("nevermore") }
+
+    let has_bal = has_any_model(dir, bal_cands)
+    if has_bal { found += 1u64 } else { missing.push("marco_balloon") }
+
+    let has_m109 = has_any_model(dir, m109_cands)
+    if has_m109 { found += 1u64 } else { missing.push("manga109") }
+
+    ModelChecklist { found, core_ok: has_gate && has_booru && has_m109, missing }
+}
+
+priv fn format_status_human(body: str) -> str {
+    let bytes = std.bytes.of_str(body)
+    try {
+        let c = std.json.Cursor.new(bytes.view_of())
+        let running = c.bool_or("running", true)?
+        let enabled = c.bool_or("enabled", true)?
+        let paused = c.bool_or("paused", false)?
+        let perm = c.str_or("screen_permission", "unknown")?
+        let models_ready = c.bool_or("models_ready", false)?
+        let active_app = c.str_or("active_app", "")?
+        let regions = c.u64_or("active_regions", 0u64)?
+        let state_lbl = if !running {
+            "stopped"
+        } else if paused {
+            "paused"
+        } else if enabled {
+            "active"
+        } else {
+            "disabled"
+        }
+        let out = "Mango: $state_lbl\n  Screen Recording : $perm\n  Models ready     : $models_ready\n  Active regions   : $regions\n"
+        if !active_app.is_empty() {
+            out.push("  Active app       : $active_app\n")
+        }
+        out
+    } catch {
+        std.json.Bad { .. } => {
+            if body.ends_with("\n") { body.clone() } else { "${body}\n" }
+        }
+    }
+}
+
+priv fn cmd_status(args: Vec<str>) -> u8 needs { ShieldSys, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let json_out = has_flag(args, "--json")
+    let (rc, body) = send_ipc("status")
+    if rc == 0i32 {
+        if json_out {
+            let line = if body.ends_with("\n") { body.clone() } else { "${body}\n" }
+            write_line(line)
+        } else {
+            write_line(format_status_human(body))
+        }
+        return 0
+    }
+    if rc == -3i32 {
+        let perm_code = ShieldSys.probe_screen_permission()
+        let models_dir = parse_opt_str(args, "--models", default_models_dir())
+        let models = inspect_models(models_dir)
+        let models_ready = models.found == 5u64
+        if json_out {
+            let payload = OfflineStatus {
+                version: 1u32,
+                running: false,
+                screen_permission: permission_slug(perm_code),
+                models_ready
+            }
+            write_line("${std.json.encode<OfflineStatus>(payload)}\n")
+        } else {
+            write_line("Mango is not running.\n")
+            write_line("  Screen Recording : ${permission_label(perm_code)}\n")
+            if models_ready {
+                write_line("  Models           : Ready (5/5) in $models_dir\n")
+            } else {
+                write_line("  Models           : ${models.found}/5 in $models_dir\n")
+            }
+        }
+        return 3
+    }
+    std.sys.Stdio.eprintln("mango: failed to query status (ipc error $rc)")
+    1
+}
+
+priv fn check_tag(status: str) -> str {
+    if status == "ok" {
+        "OK  "
+    } else if status == "warn" {
+        "WARN"
+    } else {
+        "FAIL"
+    }
+}
+
+priv fn cmd_doctor(args: Vec<str>) -> u8 needs { ShieldSys, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let json_out = has_flag(args, "--json")
+    let checks: Vec<DoctorCheck> = []
+    let has_fail = false
+
+    // (a) Code signing stability (ad-hoc signatures break macOS TCC across rebuilds)
+    let sign_buf: Vec<u8> = Vec.filled(512u64, 0u8)
+    let sign_cap = sign_buf.len()
+    let sign_rc = ShieldSys.signing_status(mut sign_buf.view_of_mut(), sign_cap)
+    let sign_info = read_cstr_buf(sign_buf.view_of())
+    if sign_rc == 1i32 {
+        let detail = if sign_info.is_empty() { "Stable code signature" } else { sign_info }
+        checks.push(DoctorCheck { name: "signing", status: "ok", detail, fix: "" })
+    } else if sign_rc == 0i32 {
+        let detail = if sign_info.is_empty() {
+            "Ad-hoc signature (rebuilds reset Screen Recording permission)"
+        } else {
+            "Ad-hoc signature: $sign_info"
+        }
+        checks.push(DoctorCheck {
+            name: "signing",
+            status: "warn",
+            detail,
+            fix: "Run ./scripts/setup-local-signing.sh and rebuild with ./scripts/build-app.sh"
+        })
+    } else {
+        let detail = if sign_info.is_empty() {
+            "Unable to inspect code signature"
+        } else {
+            sign_info
+        }
+        checks.push(DoctorCheck {
+            name: "signing",
+            status: "warn",
+            detail,
+            fix: "Verify bundle signature with codesign -dv --verbose=2 /Applications/Mango.app"
+        })
+    }
+
+    // (b) Screen Recording 3-state permission
+    let perm_code = ShieldSys.probe_screen_permission()
+    if perm_code == 2i32 {
+        checks.push(DoctorCheck {
+            name: "screen_recording",
+            status: "ok",
+            detail: "Allowed",
+            fix: ""
+        })
+    } else if perm_code == 1i32 {
+        checks.push(DoctorCheck {
+            name: "screen_recording",
+            status: "warn",
+            detail: "Granted in System Settings, restart required",
+            fix: "Quit and relaunch Mango.app to activate Screen Recording"
+        })
+    } else {
+        has_fail = true
+        checks.push(DoctorCheck {
+            name: "screen_recording",
+            status: "fail",
+            detail: "Off (Screen Recording permission not granted)",
+            fix: "Enable Mango in System Settings > Privacy & Security > Screen Recording"
+        })
+    }
+
+    // (c) Models directory + all 5 winning .onnx files
+    let models_dir = parse_opt_str(args, "--models", default_models_dir())
+    let models = inspect_models(models_dir)
+    if models.found == 5u64 {
+        checks.push(DoctorCheck {
+            name: "models",
+            status: "ok",
+            detail: "5/5 winning models ready in $models_dir",
+            fix: ""
+        })
+    } else if models.core_ok {
+        let miss = std.text.join(models.missing, ", ")
+        checks.push(DoctorCheck {
+            name: "models",
+            status: "warn",
+            detail: "${models.found}/5 models ready in $models_dir (missing: $miss)",
+            fix: "Run ./scripts/fetch_models.sh"
+        })
+    } else {
+        has_fail = true
+        let miss = std.text.join(models.missing, ", ")
+        checks.push(DoctorCheck {
+            name: "models",
+            status: "fail",
+            detail: "${models.found}/5 models ready in $models_dir (missing: $miss)",
+            fix: "Run ./scripts/fetch_models.sh"
+        })
+    }
+
+    // (d) Running Mango instance via IPC status
+    let (ipc_rc, _) = send_ipc("status")
+    if ipc_rc == 0i32 {
+        checks.push(DoctorCheck {
+            name: "ipc",
+            status: "ok",
+            detail: "Mango is running and responding to IPC",
+            fix: ""
+        })
+    } else if ipc_rc == -3i32 {
+        checks.push(DoctorCheck {
+            name: "ipc",
+            status: "warn",
+            detail: "Mango is not currently running",
+            fix: "Launch Mango.app (or run mango)"
+        })
+    } else {
+        has_fail = true
+        checks.push(DoctorCheck {
+            name: "ipc",
+            status: "fail",
+            detail: "IPC error talking to Mango (code $ipc_rc)",
+            fix: "Quit and relaunch Mango.app"
+        })
+    }
+
+    // (e) Config file readability & JSON validity
+    let cfg_path = config_path()
+    let cfg_exists = std.sys.Fs.exists(cfg_path) catch { std.sys.IoError { .. } => false }
+    if !cfg_exists {
+        checks.push(DoctorCheck {
+            name: "config",
+            status: "ok",
+            detail: "Using defaults ($cfg_path not created yet)",
+            fix: ""
+        })
+    } else {
+        let cfg_read_ok = true
+        let raw = std.sys.Fs.read_text(cfg_path) catch {
+            std.sys.IoError { .. } => { cfg_read_ok = false; "" }
+            std.Malformed { .. } => { cfg_read_ok = false; "" }
+        }
+        if cfg_read_ok {
+            let cfg_valid = true
+            let _ = std.json.decode<AppConfig>(raw) catch {
+                std.json.Bad { .. } => {
+                    cfg_valid = false
+                    default_app_config()
+                }
+            }
+            if cfg_valid {
+                checks.push(DoctorCheck {
+                    name: "config",
+                    status: "ok",
+                    detail: "Valid config at $cfg_path",
+                    fix: ""
+                })
+            } else {
+                has_fail = true
+                checks.push(DoctorCheck {
+                    name: "config",
+                    status: "fail",
+                    detail: "Invalid JSON in $cfg_path",
+                    fix: "Move or delete $cfg_path so Mango recreates defaults"
+                })
+            }
+        } else {
+            has_fail = true
+            checks.push(DoctorCheck {
+                name: "config",
+                status: "fail",
+                detail: "Unreadable config at $cfg_path",
+                fix: "Check permissions on $cfg_path or delete it to reset"
+            })
+        }
+    }
+
+    if json_out {
+        let report = DoctorReport { version: 1u32, ok: !has_fail, checks }
+        write_line("${std.json.encode<DoctorReport>(report)}\n")
+    } else {
+        for i in 0..checks.len() {
+            write_line("[${check_tag(checks[i].status)}] ${checks[i].name}: ${checks[i].detail}\n")
+            if !checks[i].fix.is_empty() {
+                write_line("       fix: ${checks[i].fix}\n")
+            }
+        }
+    }
+    if has_fail { 1 } else { 0 }
+}
+
+priv fn cmd_ipc_simple(cmd: str) -> u8 needs { ShieldSys, std.sys.Stdio } {
+    let (rc, body) = send_ipc(cmd)
+    if rc == 0i32 {
+        if !body.is_empty() {
+            let line = if body.ends_with("\n") { body.clone() } else { "${body}\n" }
+            write_line(line)
+        }
+        return 0
+    }
+    if rc == -3i32 {
+        std.sys.Stdio.eprintln("Mango is not running.")
+        return 3
+    }
+    std.sys.Stdio.eprintln("mango: command '$cmd' failed (ipc error $rc)")
+    1
+}
+
+priv fn cmd_pause(args: Vec<str>) -> u8 needs { ShieldSys, std.sys.Stdio } {
+    if args.len() >= 2 {
+        let ok = true
+        let _ = std.num.parse_u64(args[1]) catch {
+            std.Malformed { .. } => { ok = false; 0u64 }
+            std.Overflow { .. } => { ok = false; 0u64 }
+        }
+        if !ok {
+            std.sys.Stdio.eprintln("usage: mango pause [minutes]")
+            return 2
+        }
+    }
+    cmd_ipc_simple("pause")
 }
 
 priv fn cmd_blur(args: Vec<str>, cfg: BlurConfig, models_dir: str, compute_mode: i32) -> u8 needs { OrtSys, std.sys.Fs, std.sys.Stdio } {
@@ -210,49 +640,85 @@ priv fn cmd_scan(args: Vec<str>, cfg: BlurConfig, models_dir: str, compute_mode:
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    provide { noramlmanga.OrtSys, noramlmanga.ShieldSys, noramlmanga.MangoEngineSys, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
-        let args = std.os.args()
+    let args = std.os.args()
 
-        // Default (double-click Mango.app, Spotlight, Dock, or `mango` with no args): launch native GUI!
-        if args.len() == 0 || args[0] == "app" || args[0].starts_with("-psn_") {
+    // Parse CLI BEFORE touching GUI/Metal/locks.
+    if args.len() == 0 || args[0] == "app" || args[0].starts_with("-psn_") {
+        provide { noramlmanga.OrtSys, noramlmanga.ShieldSys, noramlmanga.MangoEngineSys, noramlmanga.UpdaterSys, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
             return run_desktop_app()
         }
+    }
 
-        let cmd = args[0].clone()
-        if cmd == "help" || cmd == "--help" || cmd == "-h" {
-            print_usage() catch { e => std.sys.Stdio.eprintln("stdout error: $e") }
-            return 0
+    let cmd = args[0].clone()
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        print_usage() catch { e => std.sys.Stdio.eprintln("stdout error: $e") }
+        return 0
+    }
+    if cmd == "version" || cmd == "--version" || cmd == "-V" {
+        write_line("Mango 0.3.0\n")
+        return 0
+    }
+    if cmd == "--probe-screen-access" {
+        provide { noramlmanga.ShieldSys } {
+            let code = ShieldSys.probe_screen_access_cli()
+            return (code & 0xFFi32).to_u8()
         }
-        if cmd == "qa-render" {
-            let out_dir = if args.len() >= 2 { args[1].clone() } else { "ui_qa" }
+    }
+    if cmd == "status" {
+        provide { noramlmanga.ShieldSys } {
+            return cmd_status(args)
+        }
+    }
+    if cmd == "doctor" {
+        provide { noramlmanga.ShieldSys } {
+            return cmd_doctor(args)
+        }
+    }
+    if cmd == "open" || cmd == "hide" || cmd == "toggle" || cmd == "resume" || cmd == "quit" {
+        provide { noramlmanga.ShieldSys } {
+            return cmd_ipc_simple(cmd)
+        }
+    }
+    if cmd == "pause" {
+        provide { noramlmanga.ShieldSys } {
+            return cmd_pause(args)
+        }
+    }
+    if cmd == "qa-render" {
+        let out_dir = if args.len() >= 2 { args[1].clone() } else { "ui_qa" }
+        provide { noramlmanga.OrtSys, noramlmanga.ShieldSys, noramlmanga.MangoEngineSys, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
             return run_ui_qa_render(out_dir)
         }
+    }
 
-        let models_dir = parse_opt_str(args, "--models", default_models_dir())
-        let compute_mode: i32 = if has_flag(args, "--cpu") { 0i32 } else { 1i32 }
-        let cfg = BlurConfig {
-            gate_thresh: parse_opt_f32(args, "--gate", 0.35),
-            det_thresh: parse_opt_f32(args, "--thresh", 0.45),
-            panel_det_thresh: parse_opt_f32(args, "--panel-thresh", 0.34),
-            bubble_thresh: parse_opt_f32(args, "--bubble-thresh", 0.35),
-            force_detect: has_flag(args, "--force"),
-            deep_panel_scan: !has_flag(args, "--no-panel-scan"),
-            male_chest_veto: !has_flag(args, "--no-male-veto"),
-            strict_seinen_fallback: has_flag(args, "--strict-seinen"),
-            style: parse_style(parse_opt_str(args, "--style", "gaussian")),
-            blur_radius: parse_opt_u64(args, "--radius", 22).to_u32(),
-            debug_boxes: has_flag(args, "--debug-boxes"),
-            jpeg_quality: parse_opt_u64(args, "--quality", 90).to_u32()
-        }
+    let models_dir = parse_opt_str(args, "--models", default_models_dir())
+    let compute_mode: i32 = if has_flag(args, "--cpu") { 0i32 } else { 1i32 }
+    let cfg = BlurConfig {
+        gate_thresh: parse_opt_f32(args, "--gate", 0.15),
+        det_thresh: parse_opt_f32(args, "--thresh", 0.45),
+        panel_det_thresh: parse_opt_f32(args, "--panel-thresh", 0.34),
+        bubble_thresh: parse_opt_f32(args, "--bubble-thresh", 0.35),
+        force_detect: has_flag(args, "--force"),
+        deep_panel_scan: !has_flag(args, "--no-panel-scan"),
+        male_chest_veto: !has_flag(args, "--no-male-veto"),
+        strict_seinen_fallback: has_flag(args, "--strict-seinen"),
+        style: parse_style(parse_opt_str(args, "--style", "gaussian")),
+        blur_radius: parse_opt_u64(args, "--radius", 22).to_u32(),
+        debug_boxes: has_flag(args, "--debug-boxes"),
+        jpeg_quality: parse_opt_u64(args, "--quality", 90).to_u32()
+    }
 
-        if cmd == "blur" {
+    if cmd == "blur" {
+        provide { noramlmanga.OrtSys } {
             cmd_blur(args, cfg, models_dir, compute_mode)
-        } else if cmd == "scan" {
-            cmd_scan(args, cfg, models_dir, compute_mode)
-        } else {
-            std.sys.Stdio.eprintln("unknown command: $cmd")
-            print_usage() catch { e => std.sys.Stdio.eprintln("stdout error: $e") }
-            2
         }
+    } else if cmd == "scan" {
+        provide { noramlmanga.OrtSys } {
+            cmd_scan(args, cfg, models_dir, compute_mode)
+        }
+    } else {
+        std.sys.Stdio.eprintln("unknown command: $cmd")
+        print_usage() catch { e => std.sys.Stdio.eprintln("stdout error: $e") }
+        2
     }
 }

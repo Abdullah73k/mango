@@ -1,17 +1,14 @@
 /*
- * shield_macos.m — Native macOS Screen Shield, Click-Through Overlay & Menu Bar Tray
+ * shield_macos.m — Native macOS Permissions, Recovery, Single-Instance IPC & Menu Bar Tray
  *
  * Requirements:
  *   - Compile with: -fobjc-arc -std=c17
- *   - Frameworks: AppKit, CoreGraphics, ScreenCaptureKit, CoreImage, QuartzCore, Foundation
+ *   - Frameworks: AppKit, CoreGraphics, Foundation
  *
  * Integration contract with Blood pkg/ui/mac/shell_mac.m:
  *   - NEVER calls [NSApp setDelegate:], [NSApp setMainMenu:], or [NSApp run].
- *   - Posts an NSEventTypeApplicationDefined wakeup event when tray actions arrive so Blood's
- *     nextEventMatchingMask: poll loop wakes immediately.
- *   - Uses ScreenCaptureKit (SCShareableContent + SCScreenshotManager, macOS 14/15/26/27+)
- *     with excludingApplications:[selfApp] AND NSWindowSharingNone on the overlay window to
- *     guarantee ZERO self-capture feedback loops and ZERO deprecated CGWindowListCreateImage calls.
+ *   - Posts an NSEventTypeApplicationDefined wakeup event when tray/IPC/focus actions arrive
+ *     so Blood's nextEventMatchingMask: poll loop wakes immediately.
  */
 
 #if !__has_feature(objc_arc)
@@ -19,26 +16,39 @@
 #endif
 
 #import <AppKit/AppKit.h>
+#import <CoreFoundation/CoreFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
-#import <CoreImage/CoreImage.h>
 #import <Foundation/Foundation.h>
-#import <QuartzCore/QuartzCore.h>
-#import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <objc/runtime.h>
 
+#include <crt_externs.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <mach-o/dyld.h>
-#include <math.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <spawn.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "shield.h"
 #include "mango_engine.h"
 
 /* ============================================================================
- * Helpers: Main-Thread Dispatch & Wakeup
+ * Helpers: Main-Thread Dispatch, Wakeup, Paths & String Safety
  * ============================================================================ */
 
 static void shield_run_main_sync(dispatch_block_t block) {
@@ -79,16 +89,15 @@ static void shield_post_appkit_wakeup(void) {
 }
 
 static uint64_t shield_copy_nsstring_utf8(NSString *str, char *buf, uint64_t cap) {
-    if (!buf || cap == 0) return 0;
+    if (!buf || cap == 0u) return 0u;
     buf[0] = '\0';
-    if (!str || str.length == 0) return 0;
+    if (!str || str.length == 0u) return 0u;
     const char *utf8 = str.UTF8String;
-    if (!utf8) return 0;
+    if (!utf8) return 0u;
     size_t len = strlen(utf8);
     if (len >= (size_t)cap) {
         len = (size_t)cap - 1u;
-        /* Avoid splitting a multi-byte UTF-8 sequence */
-        while (len > 0 && (((unsigned char)utf8[len]) & 0xC0u) == 0x80u) {
+        while (len > 0u && (((unsigned char)utf8[len]) & 0xC0u) == 0x80u) {
             len--;
         }
     }
@@ -97,70 +106,20 @@ static uint64_t shield_copy_nsstring_utf8(NSString *str, char *buf, uint64_t cap
     return (uint64_t)len;
 }
 
-static float shield_clampf(float v, float lo, float hi) {
-    if (v < lo) return lo;
-    if (v > hi) return hi;
-    return v;
-}
-
-static float shield_smoothstep(float e0, float e1, float x) {
-    if (e1 <= e0) return (x < e0) ? 0.0f : 1.0f;
-    float t = shield_clampf((x - e0) / (e1 - e0), 0.0f, 1.0f);
-    return t * t * (3.0f - 2.0f * t);
-}
-
-/* ============================================================================
- * 1. Permissions, Active App & Launch-at-Login
- * ============================================================================ */
-
-int32_t shield_has_screen_permission(void) {
-    return CGPreflightScreenCaptureAccess() ? 1 : 0;
-}
-
-int32_t shield_request_screen_permission(void) {
-    return CGRequestScreenCaptureAccess() ? 1 : 0;
-}
-
-int32_t shield_open_screen_settings(void) {
-    __block BOOL ok = NO;
-    shield_run_main_sync(^{
-        @autoreleasepool {
-            NSURL *url = [NSURL URLWithString:
-                @"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"];
-            if (url) {
-                ok = [[NSWorkspace sharedWorkspace] openURL:url];
-            }
+static uint64_t shield_copy_cstr(const char *src, char *buf, uint64_t cap) {
+    if (!buf || cap == 0u) return 0u;
+    buf[0] = '\0';
+    if (!src || src[0] == '\0') return 0u;
+    size_t len = strlen(src);
+    if (len >= (size_t)cap) {
+        len = (size_t)cap - 1u;
+        while (len > 0u && (((unsigned char)src[len]) & 0xC0u) == 0x80u) {
+            len--;
         }
-    });
-    return ok ? 0 : -1;
-}
-
-uint64_t shield_active_app_name(char *buf, uint64_t cap) {
-    if (!buf || cap == 0) return 0;
-    __block NSString *name = nil;
-    @autoreleasepool {
-        NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
-        name = front.localizedName;
     }
-    return shield_copy_nsstring_utf8(name, buf, cap);
-}
-
-uint64_t shield_active_app_bundle_id(char *buf, uint64_t cap) {
-    if (!buf || cap == 0) return 0;
-    __block NSString *bid = nil;
-    @autoreleasepool {
-        NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
-        bid = front.bundleIdentifier;
-    }
-    return shield_copy_nsstring_utf8(bid, buf, cap);
-}
-
-static NSString *const kShieldLaunchAgentLabel = @"com.abdullah.mango";
-
-static NSString *shield_launch_agent_plist_path(void) {
-    NSString *home = NSHomeDirectory();
-    return [home stringByAppendingPathComponent:
-        @"Library/LaunchAgents/com.abdullah.mango.plist"];
+    memcpy(buf, src, len);
+    buf[len] = '\0';
+    return (uint64_t)len;
 }
 
 static NSString *shield_resolve_exec_path(const char *override_path) {
@@ -168,12 +127,12 @@ static NSString *shield_resolve_exec_path(const char *override_path) {
         return [NSString stringWithUTF8String:override_path];
     }
     NSString *bundleExec = [[NSBundle mainBundle] executablePath];
-    if (bundleExec && bundleExec.length > 0) {
+    if (bundleExec && bundleExec.length > 0u) {
         return bundleExec;
     }
-    uint32_t sz = 0;
+    uint32_t sz = 0u;
     (void)_NSGetExecutablePath(NULL, &sz);
-    if (sz > 0) {
+    if (sz > 0u) {
         char *tmp = (char *)malloc((size_t)sz + 1u);
         if (tmp) {
             NSString *resolved = nil;
@@ -193,6 +152,463 @@ static NSString *shield_resolve_exec_path(const char *override_path) {
     return nil;
 }
 
+static int shield_config_dir_path(char *out, size_t out_cap) {
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    const char *home = getenv("HOME");
+    int n = 0;
+    if (xdg && xdg[0] != '\0') {
+        n = snprintf(out, out_cap, "%s/mango", xdg);
+    } else if (home && home[0] != '\0') {
+        n = snprintf(out, out_cap, "%s/.config/mango", home);
+    } else {
+        return -1;
+    }
+    return (n > 0 && (size_t)n < out_cap) ? 0 : -1;
+}
+
+static int shield_ensure_config_dir(char *out, size_t out_cap) {
+    if (shield_config_dir_path(out, out_cap) != 0) return -1;
+    char tmp[PATH_MAX];
+    size_t len = strlen(out);
+    if (len == 0u || len >= sizeof(tmp)) return -1;
+    memcpy(tmp, out, len + 1u);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            (void)mkdir(tmp, 0755);
+            *p = '/';
+        }
+    }
+    if (mkdir(out, 0700) != 0 && errno != EEXIST) {
+        return -1;
+    }
+    (void)chmod(out, 0700);
+    return 0;
+}
+
+static void shield_action_push(int32_t action);
+
+/* ============================================================================
+ * 1. Hex / Isocast 3-State Screen Recording Permission Probe & Recovery
+ * ============================================================================ */
+
+typedef int (*shield_tcc_preflight_fn)(CFStringRef service, CFDictionaryRef options);
+typedef int (*shield_setdisclaim_fn)(posix_spawnattr_t *attrs, int disclaim);
+
+static int shield_tcc_screen_capture_granted(void) {
+    static shield_tcc_preflight_fn s_preflight = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        void *handle = dlopen(
+            "/System/Library/PrivateFrameworks/TCC.framework/Versions/A/TCC",
+            RTLD_LAZY
+        );
+        if (handle) {
+            void *sym = dlsym(handle, "TCCAccessPreflight");
+            if (sym) {
+                memcpy(&s_preflight, &sym, sizeof(s_preflight));
+            }
+        }
+    });
+    if (!s_preflight) return -1;
+    return (s_preflight(CFSTR("kTCCServiceScreenCapture"), NULL) == 0) ? 1 : 0;
+}
+
+int32_t shield_probe_screen_access_cli(void) {
+    int granted = CGPreflightScreenCaptureAccess() ? 1 : 0;
+    if (!granted) {
+        if (shield_tcc_screen_capture_granted() == 1) {
+            granted = 1;
+        }
+    }
+    return 0x40 | (granted ? 1 : 0);
+}
+
+static int shield_spawn_disclaimed_probe(void) {
+    @autoreleasepool {
+        NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
+        if (!bundlePath || ![bundlePath hasSuffix:@".app"]) {
+            return 0;
+        }
+        NSString *execPath = shield_resolve_exec_path(NULL);
+        if (!execPath || execPath.length == 0u) {
+            return 0;
+        }
+        const char *exec_c = execPath.UTF8String;
+        if (!exec_c || exec_c[0] == '\0') {
+            return 0;
+        }
+
+        posix_spawnattr_t attrs;
+        if (posix_spawnattr_init(&attrs) != 0) {
+            return 0;
+        }
+        (void)posix_spawnattr_setflags(&attrs, POSIX_SPAWN_CLOEXEC_DEFAULT);
+
+        void *sd_sym = dlsym(RTLD_DEFAULT, "responsibility_spawnattrs_setdisclaim");
+        if (sd_sym) {
+            shield_setdisclaim_fn setdisclaim = NULL;
+            memcpy(&setdisclaim, &sd_sym, sizeof(setdisclaim));
+            if (setdisclaim) {
+                (void)setdisclaim(&attrs, 1);
+            }
+        }
+
+        posix_spawn_file_actions_t fa;
+        if (posix_spawn_file_actions_init(&fa) != 0) {
+            posix_spawnattr_destroy(&attrs);
+            return 0;
+        }
+        (void)posix_spawn_file_actions_addopen(&fa, STDIN_FILENO,  "/dev/null", O_RDONLY, 0);
+        (void)posix_spawn_file_actions_addopen(&fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+        (void)posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+
+        char arg0[PATH_MAX];
+        (void)shield_copy_cstr(exec_c, arg0, sizeof(arg0));
+        char arg1[] = "--probe-screen-access";
+        char *argv[] = { arg0, arg1, NULL };
+
+        pid_t pid = -1;
+        int rc = posix_spawn(&pid, exec_c, &fa, &attrs, argv, *_NSGetEnviron());
+        posix_spawn_file_actions_destroy(&fa);
+        posix_spawnattr_destroy(&attrs);
+        if (rc != 0 || pid <= 0) {
+            return 0;
+        }
+
+        int status = 0;
+        int exited = 0;
+        for (int i = 0; i < 200; i++) { /* Up to 2.0s */
+            pid_t w = waitpid(pid, &status, WNOHANG);
+            if (w == pid) {
+                exited = 1;
+                break;
+            }
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            usleep(10000);
+        }
+        if (!exited) {
+            (void)kill(pid, SIGKILL);
+            (void)waitpid(pid, &status, 0);
+            return 0;
+        }
+        if (WIFEXITED(status)) {
+            int code = WEXITSTATUS(status);
+            if ((code & 0xF0) == 0x40 && (code & 0x01) == 1) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+}
+
+int32_t shield_probe_screen_permission(void) {
+    /* Fast path: granted in current process */
+    if (CGPreflightScreenCaptureAccess()) {
+        return SHIELD_PERM_ALLOWED;
+    }
+    /* Live TCC check bypassing stale process cache */
+    if (shield_tcc_screen_capture_granted() == 1) {
+        return SHIELD_PERM_NEEDS_RESTART;
+    }
+    /* Disclaimed self-probe inside .app bundles (Isocast standard) */
+    if (shield_spawn_disclaimed_probe() == 1) {
+        return SHIELD_PERM_NEEDS_RESTART;
+    }
+    return SHIELD_PERM_OFF;
+}
+
+int32_t shield_has_screen_permission(void) {
+    return CGPreflightScreenCaptureAccess() ? 1 : 0;
+}
+
+int32_t shield_request_screen_permission(void) {
+    return CGRequestScreenCaptureAccess() ? 1 : 0;
+}
+
+static BOOL shield_open_screen_settings_once(void) {
+    NSURL *primary = [NSURL URLWithString:
+        @"x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ScreenCapture"];
+    if (primary && [[NSWorkspace sharedWorkspace] openURL:primary]) {
+        return YES;
+    }
+    NSURL *fallback = [NSURL URLWithString:
+        @"x-apple.preference.security?Privacy_ScreenCapture"];
+    if (fallback && [[NSWorkspace sharedWorkspace] openURL:fallback]) {
+        return YES;
+    }
+    return NO;
+}
+
+int32_t shield_open_screen_settings(void) {
+    __block BOOL ok = NO;
+    shield_run_main_sync(^{
+        @autoreleasepool {
+            ok = shield_open_screen_settings_once();
+        }
+    });
+    /* Hex cold-launch System Settings workaround: re-send deep link at +0.35s and +1.2s */
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            (void)shield_open_screen_settings_once();
+        }
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1200 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            (void)shield_open_screen_settings_once();
+        }
+    });
+    return ok ? 0 : -1;
+}
+
+static void shield_run_tccutil_reset(const char *bundle_id) {
+    if (!bundle_id || !bundle_id[0]) return;
+    char tcc_path[] = "/usr/bin/tccutil";
+    char cmd_reset[] = "reset";
+    char svc[] = "ScreenCapture";
+    char bid_buf[256];
+    (void)shield_copy_cstr(bundle_id, bid_buf, sizeof(bid_buf));
+    char *argv[] = { tcc_path, cmd_reset, svc, bid_buf, NULL };
+
+    posix_spawnattr_t attrs;
+    posix_spawn_file_actions_t fa;
+    if (posix_spawnattr_init(&attrs) != 0) return;
+    (void)posix_spawnattr_setflags(&attrs, POSIX_SPAWN_CLOEXEC_DEFAULT);
+    if (posix_spawn_file_actions_init(&fa) != 0) {
+        posix_spawnattr_destroy(&attrs);
+        return;
+    }
+    (void)posix_spawn_file_actions_addopen(&fa, STDIN_FILENO,  "/dev/null", O_RDONLY, 0);
+    (void)posix_spawn_file_actions_addopen(&fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    (void)posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+
+    pid_t pid = -1;
+    int rc = posix_spawn(&pid, tcc_path, &fa, &attrs, argv, *_NSGetEnviron());
+    posix_spawn_file_actions_destroy(&fa);
+    posix_spawnattr_destroy(&attrs);
+    if (rc == 0 && pid > 0) {
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    }
+}
+
+int32_t shield_reset_screen_permission(void) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            shield_run_tccutil_reset("com.abdullah.mango");
+            shield_run_tccutil_reset("com.abdullah.noramlmanga");
+            (void)CGRequestScreenCaptureAccess();
+            (void)shield_open_screen_settings();
+            shield_action_push(SHIELD_ACTION_APP_ACTIVATED);
+        }
+    });
+    return 0;
+}
+
+int32_t shield_relaunch_app(void) {
+    @autoreleasepool {
+        NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
+        if (!bundlePath || ![bundlePath hasSuffix:@".app"]) {
+            return -1;
+        }
+        const char *bundle_c = bundlePath.UTF8String;
+        if (!bundle_c || !bundle_c[0]) {
+            return -1;
+        }
+
+        char pid_buf[32];
+        snprintf(pid_buf, sizeof(pid_buf), "%d", (int)getpid());
+        char bundle_buf[PATH_MAX];
+        (void)shield_copy_cstr(bundle_c, bundle_buf, sizeof(bundle_buf));
+
+        char sh_path[] = "/bin/sh";
+        char opt_c[]   = "-c";
+        char script[]  = "pid=$1; bundle=$2; while kill -0 \"$pid\" 2>/dev/null; do sleep 0.1; done; exec /usr/bin/open \"$bundle\"";
+        char arg0[]    = "mango-relaunch";
+        char *argv[]   = { sh_path, opt_c, script, arg0, pid_buf, bundle_buf, NULL };
+
+        posix_spawnattr_t attrs;
+        posix_spawn_file_actions_t fa;
+        if (posix_spawnattr_init(&attrs) != 0) return -1;
+        (void)posix_spawnattr_setflags(&attrs, POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSID);
+
+        if (posix_spawn_file_actions_init(&fa) != 0) {
+            posix_spawnattr_destroy(&attrs);
+            return -1;
+        }
+        (void)posix_spawn_file_actions_addopen(&fa, STDIN_FILENO,  "/dev/null", O_RDONLY, 0);
+        (void)posix_spawn_file_actions_addopen(&fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+        (void)posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+
+        pid_t child = -1;
+        int rc = posix_spawn(&child, sh_path, &fa, &attrs, argv, *_NSGetEnviron());
+        posix_spawn_file_actions_destroy(&fa);
+        posix_spawnattr_destroy(&attrs);
+        return (rc == 0 && child > 0) ? 0 : -1;
+    }
+}
+
+uint64_t shield_bundle_resource_path(const char *rel_path, char *buf, uint64_t cap) {
+    if (!buf || cap == 0u) return 0u;
+    buf[0] = '\0';
+    if (!rel_path || rel_path[0] == '\0') return 0u;
+    @autoreleasepool {
+        NSString *resDir = [[NSBundle mainBundle] resourcePath];
+        if (!resDir || resDir.length == 0u) return 0u;
+        NSString *rel = [NSString stringWithUTF8String:rel_path];
+        if (!rel || rel.length == 0u) return 0u;
+        NSString *full = [resDir stringByAppendingPathComponent:rel];
+        if (![[NSFileManager defaultManager] fileExistsAtPath:full]) {
+            return 0u;
+        }
+        return shield_copy_nsstring_utf8(full, buf, cap);
+    }
+}
+
+int32_t shield_signing_status(char *buf, uint64_t cap) {
+    if (buf && cap > 0u) buf[0] = '\0';
+    @autoreleasepool {
+        NSString *target = [[NSBundle mainBundle] bundlePath];
+        if (!target || ![target hasSuffix:@".app"]) {
+            target = shield_resolve_exec_path(NULL);
+        }
+        if (!target || target.length == 0u) return -1;
+        const char *target_c = target.UTF8String;
+        if (!target_c || !target_c[0]) return -1;
+
+        int pipefd[2] = { -1, -1 };
+        if (pipe(pipefd) != 0) return -1;
+        (void)fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(pipefd[1], F_SETFD, FD_CLOEXEC);
+
+        posix_spawnattr_t attrs;
+        posix_spawn_file_actions_t fa;
+        if (posix_spawnattr_init(&attrs) != 0) {
+            close(pipefd[0]);
+            close(pipefd[1]);
+            return -1;
+        }
+        (void)posix_spawnattr_setflags(&attrs, POSIX_SPAWN_CLOEXEC_DEFAULT);
+
+        if (posix_spawn_file_actions_init(&fa) != 0) {
+            posix_spawnattr_destroy(&attrs);
+            close(pipefd[0]);
+            close(pipefd[1]);
+            return -1;
+        }
+        (void)posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+        (void)posix_spawn_file_actions_adddup2(&fa, pipefd[1], STDOUT_FILENO);
+        (void)posix_spawn_file_actions_adddup2(&fa, pipefd[1], STDERR_FILENO);
+
+        char cs_path[] = "/usr/bin/codesign";
+        char opt_dvv[] = "-dvv";
+        char tgt_buf[PATH_MAX];
+        (void)shield_copy_cstr(target_c, tgt_buf, sizeof(tgt_buf));
+        char *argv[] = { cs_path, opt_dvv, tgt_buf, NULL };
+
+        pid_t pid = -1;
+        int rc = posix_spawn(&pid, cs_path, &fa, &attrs, argv, *_NSGetEnviron());
+        posix_spawn_file_actions_destroy(&fa);
+        posix_spawnattr_destroy(&attrs);
+        close(pipefd[1]);
+        if (rc != 0 || pid <= 0) {
+            close(pipefd[0]);
+            return -1;
+        }
+
+        char output[4096];
+        size_t total = 0u;
+        while (total < sizeof(output) - 1u) {
+            ssize_t n = read(pipefd[0], output + total, sizeof(output) - 1u - total);
+            if (n > 0) {
+                total += (size_t)n;
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else {
+                break;
+            }
+        }
+        output[total] = '\0';
+        close(pipefd[0]);
+
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+            (void)shield_copy_cstr("unsigned", buf, cap);
+            return -1;
+        }
+
+        int is_adhoc = (strstr(output, "Signature=adhoc") != NULL) ? 1 : 0;
+        char ident[160] = { 0 };
+        char auth[256]  = { 0 };
+        char team[64]   = { 0 };
+
+        char *line = output;
+        while (line && *line) {
+            char *nl = strchr(line, '\n');
+            if (nl) *nl = '\0';
+            if (strncmp(line, "Identifier=", 11) == 0 && ident[0] == '\0') {
+                (void)shield_copy_cstr(line + 11, ident, sizeof(ident));
+            } else if (strncmp(line, "Authority=", 10) == 0 && auth[0] == '\0') {
+                (void)shield_copy_cstr(line + 10, auth, sizeof(auth));
+            } else if (strncmp(line, "TeamIdentifier=", 15) == 0 && team[0] == '\0') {
+                (void)shield_copy_cstr(line + 15, team, sizeof(team));
+            }
+            if (!nl) break;
+            line = nl + 1;
+        }
+
+        if (buf && cap > 0u) {
+            char summary[512];
+            if (is_adhoc) {
+                snprintf(summary, sizeof(summary), "adhoc (%s)",
+                         ident[0] ? ident : "unknown");
+            } else {
+                snprintf(summary, sizeof(summary), "%s (%s%s%s)",
+                         auth[0] ? auth : "signed",
+                         ident[0] ? ident : "unknown",
+                         (team[0] && strcmp(team, "not set") != 0) ? ", team=" : "",
+                         (team[0] && strcmp(team, "not set") != 0) ? team : "");
+            }
+            (void)shield_copy_cstr(summary, buf, cap);
+        }
+        return is_adhoc ? 0 : 1;
+    }
+}
+
+uint64_t shield_active_app_name(char *buf, uint64_t cap) {
+    if (!buf || cap == 0u) return 0u;
+    __block NSString *name = nil;
+    @autoreleasepool {
+        NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        name = front.localizedName;
+    }
+    return shield_copy_nsstring_utf8(name, buf, cap);
+}
+
+uint64_t shield_active_app_bundle_id(char *buf, uint64_t cap) {
+    if (!buf || cap == 0u) return 0u;
+    __block NSString *bid = nil;
+    @autoreleasepool {
+        NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        bid = front.bundleIdentifier;
+    }
+    return shield_copy_nsstring_utf8(bid, buf, cap);
+}
+
+static NSString *const kShieldLaunchAgentLabel = @"com.abdullah.mango";
+
+static NSString *shield_launch_agent_plist_path(void) {
+    NSString *home = NSHomeDirectory();
+    return [home stringByAppendingPathComponent:
+        @"Library/LaunchAgents/com.abdullah.mango.plist"];
+}
+
 int32_t shield_set_launch_at_login(int32_t enabled, const char *app_exec_path) {
     @autoreleasepool {
         NSString *plistPath = shield_launch_agent_plist_path();
@@ -208,7 +624,7 @@ int32_t shield_set_launch_at_login(int32_t enabled, const char *app_exec_path) {
         }
 
         NSString *execPath = shield_resolve_exec_path(app_exec_path);
-        if (!execPath || execPath.length == 0) {
+        if (!execPath || execPath.length == 0u) {
             return -1;
         }
 
@@ -268,7 +684,386 @@ int32_t shield_get_launch_at_login(void) {
 }
 
 /* ============================================================================
- * 2. macOS Menu Bar Tray (NSStatusItem) + Atomic Lock-Free Action Queue
+ * 2. Single-Instance Lock + Owner-Only Local Unix Socket IPC
+ * ============================================================================ */
+
+static pthread_mutex_t g_ipc_mu        = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_ipc_status_mu = PTHREAD_MUTEX_INITIALIZER;
+static int             g_lock_fd       = -1;
+static int             g_ipc_listen_fd = -1;
+static int             g_ipc_stop_pipe[2] = { -1, -1 };
+static pthread_t       g_ipc_thread;
+static int             g_ipc_thread_started = 0;
+static _Atomic int32_t g_ipc_running   = 0;
+static char            g_ipc_sock_path[PATH_MAX];
+static char            g_ipc_status_json[4096] = "{\"ok\":true,\"running\":true}\n";
+
+static ssize_t shield_write_all(int fd, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    size_t sent = 0u;
+    while (sent < len) {
+        ssize_t n = write(fd, p + sent, len - sent);
+        if (n > 0) {
+            sent += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            return -1;
+        }
+    }
+    return (ssize_t)sent;
+}
+
+static void shield_set_sock_timeouts(int fd, long sec, suseconds_t usec) {
+    struct timeval tv;
+    tv.tv_sec = sec;
+    tv.tv_usec = usec;
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
+int32_t shield_acquire_instance_lock(void) {
+    char dir[PATH_MAX];
+    if (shield_ensure_config_dir(dir, sizeof(dir)) != 0) {
+        return -1;
+    }
+    char lock_path[PATH_MAX];
+    int n = snprintf(lock_path, sizeof(lock_path), "%s/control.lock", dir);
+    if (n <= 0 || (size_t)n >= sizeof(lock_path)) {
+        return -1;
+    }
+
+    int fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    (void)fchmod(fd, 0600);
+
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        int err = errno;
+        close(fd);
+        if (err == EWOULDBLOCK || err == EAGAIN) {
+            char sink[128];
+            (void)shield_ipc_send_command("open", sink, sizeof(sink));
+            return 1;
+        }
+        return -1;
+    }
+
+    pthread_mutex_lock(&g_ipc_mu);
+    if (g_lock_fd >= 0) close(g_lock_fd);
+    g_lock_fd = fd;
+    pthread_mutex_unlock(&g_ipc_mu);
+    return 0;
+}
+
+void shield_release_instance_lock(void) {
+    pthread_mutex_lock(&g_ipc_mu);
+    if (g_lock_fd >= 0) {
+        close(g_lock_fd);
+        g_lock_fd = -1;
+    }
+    pthread_mutex_unlock(&g_ipc_mu);
+}
+
+void shield_ipc_set_status_json(const char *json) {
+    if (!json) return;
+    pthread_mutex_lock(&g_ipc_status_mu);
+    size_t len = strlen(json);
+    if (len >= sizeof(g_ipc_status_json) - 2u) {
+        len = sizeof(g_ipc_status_json) - 2u;
+    }
+    memcpy(g_ipc_status_json, json, len);
+    if (len == 0u || g_ipc_status_json[len - 1u] != '\n') {
+        g_ipc_status_json[len++] = '\n';
+    }
+    g_ipc_status_json[len] = '\0';
+    pthread_mutex_unlock(&g_ipc_status_mu);
+}
+
+static void shield_ipc_handle_client(int cfd) {
+    shield_set_sock_timeouts(cfd, 1, 0);
+    int one = 1;
+    (void)setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+
+    char req[256];
+    size_t got = 0u;
+    while (got < sizeof(req) - 1u) {
+        ssize_t n = read(cfd, req + got, sizeof(req) - 1u - got);
+        if (n > 0) {
+            got += (size_t)n;
+            if (memchr(req, '\n', got) != NULL) break;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    req[got] = '\0';
+    char *nl = strpbrk(req, "\r\n");
+    if (nl) *nl = '\0';
+    size_t rlen = strlen(req);
+    while (rlen > 0u && (req[rlen - 1u] == ' ' || req[rlen - 1u] == '\t')) {
+        req[--rlen] = '\0';
+    }
+
+    const char *reply = NULL;
+    char status_copy[4096];
+    if (strcmp(req, "open") == 0) {
+        shield_action_push(SHIELD_ACTION_OPEN_WINDOW);
+        reply = "{\"ok\":true,\"command\":\"open\"}\n";
+    } else if (strcmp(req, "hide") == 0) {
+        shield_action_push(SHIELD_ACTION_HIDE_WINDOW);
+        reply = "{\"ok\":true,\"command\":\"hide\"}\n";
+    } else if (strcmp(req, "toggle") == 0) {
+        shield_action_push(SHIELD_ACTION_TOGGLE_PROTECTION);
+        reply = "{\"ok\":true,\"command\":\"toggle\"}\n";
+    } else if (strcmp(req, "pause") == 0) {
+        shield_action_push(SHIELD_ACTION_PAUSE_5M);
+        reply = "{\"ok\":true,\"command\":\"pause\"}\n";
+    } else if (strcmp(req, "resume") == 0) {
+        shield_action_push(SHIELD_ACTION_RESUME);
+        reply = "{\"ok\":true,\"command\":\"resume\"}\n";
+    } else if (strcmp(req, "quit") == 0) {
+        shield_action_push(SHIELD_ACTION_QUIT);
+        reply = "{\"ok\":true,\"command\":\"quit\"}\n";
+    } else if (strcmp(req, "status") == 0) {
+        pthread_mutex_lock(&g_ipc_status_mu);
+        memcpy(status_copy, g_ipc_status_json, sizeof(status_copy));
+        pthread_mutex_unlock(&g_ipc_status_mu);
+        reply = status_copy;
+    } else {
+        reply = "{\"ok\":false,\"error\":\"unknown_command\"}\n";
+    }
+    (void)shield_write_all(cfd, reply, strlen(reply));
+}
+
+static void *shield_ipc_thread_main(void *arg) {
+    (void)arg;
+    for (;;) {
+        if (!atomic_load_explicit(&g_ipc_running, memory_order_acquire)) break;
+
+        struct pollfd pfds[2];
+        pthread_mutex_lock(&g_ipc_mu);
+        pfds[0].fd = g_ipc_listen_fd;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        pfds[1].fd = g_ipc_stop_pipe[0];
+        pfds[1].events = POLLIN;
+        pfds[1].revents = 0;
+        pthread_mutex_unlock(&g_ipc_mu);
+
+        if (pfds[0].fd < 0 || pfds[1].fd < 0) break;
+
+        int pr = poll(pfds, 2, -1);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+            break;
+        }
+        if (pfds[0].revents & POLLIN) {
+            int cfd = accept(pfds[0].fd, NULL, NULL);
+            if (cfd >= 0) {
+                (void)fcntl(cfd, F_SETFD, FD_CLOEXEC);
+                shield_ipc_handle_client(cfd);
+                close(cfd);
+            }
+        }
+    }
+    return NULL;
+}
+
+int32_t shield_ipc_start(void) {
+    (void)signal(SIGPIPE, SIG_IGN);
+    pthread_mutex_lock(&g_ipc_mu);
+    if (atomic_load_explicit(&g_ipc_running, memory_order_acquire)) {
+        pthread_mutex_unlock(&g_ipc_mu);
+        return 0;
+    }
+
+    char dir[PATH_MAX];
+    if (shield_ensure_config_dir(dir, sizeof(dir)) != 0) {
+        pthread_mutex_unlock(&g_ipc_mu);
+        return -1;
+    }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    int n = snprintf(g_ipc_sock_path, sizeof(g_ipc_sock_path), "%s/control.sock", dir);
+    if (n <= 0 || (size_t)n >= sizeof(addr.sun_path)) {
+        pthread_mutex_unlock(&g_ipc_mu);
+        return -1;
+    }
+
+    int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (lfd < 0) {
+        pthread_mutex_unlock(&g_ipc_mu);
+        return -1;
+    }
+    (void)fcntl(lfd, F_SETFD, FD_CLOEXEC);
+
+    (void)unlink(g_ipc_sock_path);
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, g_ipc_sock_path, (size_t)n + 1u);
+
+    if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(lfd);
+        pthread_mutex_unlock(&g_ipc_mu);
+        return -1;
+    }
+    (void)chmod(g_ipc_sock_path, 0600);
+
+    if (listen(lfd, 8) != 0) {
+        close(lfd);
+        (void)unlink(g_ipc_sock_path);
+        pthread_mutex_unlock(&g_ipc_mu);
+        return -1;
+    }
+
+    int sp[2] = { -1, -1 };
+    if (pipe(sp) != 0) {
+        close(lfd);
+        (void)unlink(g_ipc_sock_path);
+        pthread_mutex_unlock(&g_ipc_mu);
+        return -1;
+    }
+    for (int i = 0; i < 2; i++) {
+        int fl = fcntl(sp[i], F_GETFL, 0);
+        if (fl >= 0) (void)fcntl(sp[i], F_SETFL, fl | O_NONBLOCK);
+        (void)fcntl(sp[i], F_SETFD, FD_CLOEXEC);
+    }
+
+    g_ipc_listen_fd = lfd;
+    g_ipc_stop_pipe[0] = sp[0];
+    g_ipc_stop_pipe[1] = sp[1];
+    atomic_store_explicit(&g_ipc_running, 1, memory_order_release);
+
+    if (pthread_create(&g_ipc_thread, NULL, shield_ipc_thread_main, NULL) != 0) {
+        atomic_store_explicit(&g_ipc_running, 0, memory_order_release);
+        close(sp[0]);
+        close(sp[1]);
+        close(lfd);
+        g_ipc_listen_fd = -1;
+        g_ipc_stop_pipe[0] = -1;
+        g_ipc_stop_pipe[1] = -1;
+        (void)unlink(g_ipc_sock_path);
+        pthread_mutex_unlock(&g_ipc_mu);
+        return -1;
+    }
+    g_ipc_thread_started = 1;
+    pthread_mutex_unlock(&g_ipc_mu);
+    return 0;
+}
+
+void shield_ipc_stop(void) {
+    pthread_t th;
+    int join_it = 0;
+    pthread_mutex_lock(&g_ipc_mu);
+    if (!atomic_exchange_explicit(&g_ipc_running, 0, memory_order_acq_rel)) {
+        pthread_mutex_unlock(&g_ipc_mu);
+        return;
+    }
+    if (g_ipc_stop_pipe[1] >= 0) {
+        uint8_t b = 1u;
+        ssize_t w = write(g_ipc_stop_pipe[1], &b, 1u);
+        (void)w;
+    }
+    if (g_ipc_thread_started) {
+        th = g_ipc_thread;
+        join_it = 1;
+        g_ipc_thread_started = 0;
+    }
+    pthread_mutex_unlock(&g_ipc_mu);
+
+    if (join_it) {
+        (void)pthread_join(th, NULL);
+    }
+
+    pthread_mutex_lock(&g_ipc_mu);
+    if (g_ipc_listen_fd >= 0) {
+        close(g_ipc_listen_fd);
+        g_ipc_listen_fd = -1;
+    }
+    if (g_ipc_stop_pipe[0] >= 0) {
+        close(g_ipc_stop_pipe[0]);
+        g_ipc_stop_pipe[0] = -1;
+    }
+    if (g_ipc_stop_pipe[1] >= 0) {
+        close(g_ipc_stop_pipe[1]);
+        g_ipc_stop_pipe[1] = -1;
+    }
+    if (g_ipc_sock_path[0] != '\0') {
+        (void)unlink(g_ipc_sock_path);
+        g_ipc_sock_path[0] = '\0';
+    }
+    pthread_mutex_unlock(&g_ipc_mu);
+}
+
+int32_t shield_ipc_send_command(const char *cmd, char *resp_buf, uint64_t resp_cap) {
+    if (resp_buf && resp_cap > 0u) resp_buf[0] = '\0';
+    if (!cmd || cmd[0] == '\0') return -1;
+
+    char dir[PATH_MAX];
+    if (shield_config_dir_path(dir, sizeof(dir)) != 0) return -1;
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    char sock_path[PATH_MAX];
+    int n = snprintf(sock_path, sizeof(sock_path), "%s/control.sock", dir);
+    if (n <= 0 || (size_t)n >= sizeof(addr.sun_path)) return -1;
+
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    shield_set_sock_timeouts(fd, 1, 500000);
+
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, sock_path, (size_t)n + 1u);
+
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        int err = errno;
+        close(fd);
+        if (err == ENOENT || err == ECONNREFUSED) return -3;
+        return -1;
+    }
+
+    char line[256];
+    int wn = snprintf(line, sizeof(line), "%s\n", cmd);
+    if (wn <= 0 || (size_t)wn >= sizeof(line)) {
+        close(fd);
+        return -1;
+    }
+    if (shield_write_all(fd, line, (size_t)wn) < 0) {
+        close(fd);
+        return -1;
+    }
+
+    if (resp_buf && resp_cap > 0u) {
+        size_t got = 0u;
+        size_t max_read = (size_t)resp_cap - 1u;
+        while (got < max_read) {
+            ssize_t r = read(fd, resp_buf + got, max_read - got);
+            if (r > 0) {
+                got += (size_t)r;
+                if (memchr(resp_buf, '\n', got) != NULL) break;
+            } else if (r < 0 && errno == EINTR) {
+                continue;
+            } else {
+                break;
+            }
+        }
+        resp_buf[got] = '\0';
+        while (got > 0u && (resp_buf[got - 1u] == '\n' || resp_buf[got - 1u] == '\r')) {
+            resp_buf[--got] = '\0';
+        }
+    }
+    close(fd);
+    return 0;
+}
+
+/* ============================================================================
+ * 3. macOS Menu Bar Tray (NSStatusItem) + Atomic Lock-Free Action Queue
  * ============================================================================ */
 
 #define SHIELD_ACTION_Q_CAP 32u /* Power of 2 */
@@ -278,13 +1073,13 @@ static _Atomic uint32_t g_action_head = 0u;
 static _Atomic uint32_t g_action_tail = 0u;
 static _Atomic int32_t  g_app_shutting_down = 0;
 static BOOL             g_app_hooks_installed = NO;
+static id               g_app_active_observer = nil;
 
 static void shield_action_push(int32_t action) {
     if (action <= SHIELD_ACTION_NONE) return;
     uint32_t tail = atomic_load_explicit(&g_action_tail, memory_order_relaxed);
     uint32_t head = atomic_load_explicit(&g_action_head, memory_order_acquire);
     if ((uint32_t)(tail - head) >= SHIELD_ACTION_Q_CAP) {
-        /* Queue full: drop oldest rather than losing newest Quit/Toggle */
         (void)atomic_compare_exchange_strong_explicit(
             &g_action_head, &head, head + 1u, memory_order_acq_rel, memory_order_relaxed);
     }
@@ -432,8 +1227,6 @@ int32_t shield_tray_init(void) {
                 rc = 0;
                 return;
             }
-            /* Ensure NSApplication exists WITHOUT touching NSApp.delegate or NSApp.mainMenu
-             * so Blood's pkg/ui/mac/shell_mac.m owns UiAppDelegate and menus cleanly. */
             if (!NSApp) {
                 (void)[NSApplication sharedApplication];
             }
@@ -515,6 +1308,10 @@ void shield_tray_shutdown(void) {
     atomic_store_explicit(&g_app_shutting_down, 1, memory_order_release);
     shield_run_main_sync(^{
         @autoreleasepool {
+            if (g_app_active_observer) {
+                [[NSNotificationCenter defaultCenter] removeObserver:g_app_active_observer];
+                g_app_active_observer = nil;
+            }
             if (g_tray) {
                 if (g_tray.statusItem) {
                     [[NSStatusBar systemStatusBar] removeStatusItem:g_tray.statusItem];
@@ -559,6 +1356,7 @@ void shield_activate_app(void) {
                 if (win.ignoresMouseEvents) continue;
                 if (!win.canBecomeMainWindow) continue;
                 if (win.title.length == 0) continue;
+                win.collectionBehavior |= NSWindowCollectionBehaviorMoveToActiveSpace;
                 if (win.isMiniaturized) {
                     [win deminiaturize:nil];
                 }
@@ -568,11 +1366,6 @@ void shield_activate_app(void) {
     });
 }
 
-/* Blood pkg/ui/app/runner.blood routes EV_QUIT(UI_QUIT_APP) to sh.on_close (hiding instead
- * of quitting in menu-bar background mode) and drops UI_EV_REOPEN (Dock/Spotlight click does
- * nothing when hidden). Hook the host's UiAppDelegate methods after Runner initializes NSApp
- * so Cmd+Q, Dock Quit, and kAEQuitApplication always quit cleanly, while Dock/Spotlight reopen
- * always brings the Mango window back immediately. Red X / Cmd+W remain on the window delegate. */
 static BOOL mango_hook_should_handle_reopen(id self, SEL _cmd, NSApplication *sender, BOOL flag) {
     (void)self;
     (void)_cmd;
@@ -618,6 +1411,16 @@ int32_t shield_install_app_hooks(void) {
     shield_run_main_sync(^{
         @autoreleasepool {
             atomic_store_explicit(&g_app_shutting_down, 0, memory_order_release);
+            if (!g_app_active_observer) {
+                g_app_active_observer = [[NSNotificationCenter defaultCenter]
+                    addObserverForName:NSApplicationDidBecomeActiveNotification
+                                object:nil
+                                 queue:nil
+                            usingBlock:^(NSNotification *note) {
+                                (void)note;
+                                shield_action_push(SHIELD_ACTION_APP_ACTIVATED);
+                            }];
+            }
             if (g_app_hooks_installed) {
                 rc = 0;
                 return;
@@ -658,953 +1461,6 @@ int32_t shield_install_app_hooks(void) {
     return rc;
 }
 
-/* ============================================================================
- * 3. Live Screen Capture via ScreenCaptureKit (macOS 14 / 15 / 26 / 27+)
- * ============================================================================ */
-
-static _Atomic uint32_t g_last_captured_display_id = 0u;
-
-/* Cached SCShareableContent filter to avoid repeating XPC enumeration every frame (~2s TTL). */
-static dispatch_queue_t shield_capture_cache_queue(void) {
-    static dispatch_queue_t q = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        q = dispatch_queue_create("com.abdullah.noramlmanga.shield.capture_cache",
-                                  DISPATCH_QUEUE_SERIAL);
-    });
-    return q;
-}
-
-static SCContentFilter *g_cached_filter = nil;
-static CGDirectDisplayID g_cached_display_id = 0;
-static CFAbsoluteTime g_cached_filter_ts = 0.0;
-
-static CGDirectDisplayID shield_pick_target_display(uint32_t display_mode) {
-    CGDirectDisplayID main_id = CGMainDisplayID();
-    if (display_mode == SHIELD_DISPLAY_MAIN) {
-        return main_id;
-    }
-
-    /* Find display under mouse cursor using thread-safe CoreGraphics event query */
-    CGEventRef ev = CGEventCreate(NULL);
-    if (ev) {
-        CGPoint loc = CGEventGetLocation(ev);
-        CFRelease(ev);
-        CGDirectDisplayID displays[16];
-        uint32_t count = 0;
-        if (CGGetDisplaysWithPoint(loc, 16, displays, &count) == kCGErrorSuccess && count > 0) {
-            return displays[0];
-        }
-    }
-    return main_id;
-}
-
-static float shield_display_backing_scale(CGDirectDisplayID disp_id) {
-    CGRect bounds = CGDisplayBounds(disp_id);
-    if (bounds.size.width <= 0.0) return 1.0f;
-    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(disp_id);
-    if (!mode) return 1.0f;
-    size_t px_w = CGDisplayModeGetPixelWidth(mode);
-    CGDisplayModeRelease(mode);
-    if (px_w == 0) return 1.0f;
-    float scale = (float)((double)px_w / (double)bounds.size.width);
-    return (scale >= 0.5f && scale <= 4.0f) ? scale : 1.0f;
-}
-
-static SCContentFilter *shield_get_or_build_filter(CGDirectDisplayID target_id) API_AVAILABLE(macos(14.0)) {
-    __block SCContentFilter *filter = nil;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-
-    dispatch_sync(shield_capture_cache_queue(), ^{
-        if (g_cached_filter && g_cached_display_id == target_id && (now - g_cached_filter_ts) < 2.0) {
-            filter = g_cached_filter;
-        }
-    });
-    if (filter) return filter;
-
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    __block SCShareableContent *content = nil;
-
-    [SCShareableContent getShareableContentExcludingDesktopWindows:NO
-                                               onScreenWindowsOnly:YES
-                                                 completionHandler:^(SCShareableContent * _Nullable sc,
-                                                                     NSError * _Nullable err) {
-        if (!err && sc) {
-            content = sc;
-        }
-        dispatch_semaphore_signal(sem);
-    }];
-
-    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC)) != 0) {
-        return nil;
-    }
-    if (!content) return nil;
-
-    SCDisplay *matchedDisplay = nil;
-    for (SCDisplay *d in content.displays) {
-        if (d.displayID == target_id) {
-            matchedDisplay = d;
-            break;
-        }
-    }
-    if (!matchedDisplay) {
-        matchedDisplay = content.displays.firstObject;
-    }
-    if (!matchedDisplay) return nil;
-
-    /* Exclude our own process (both overlay window and Blood dashboard window) for zero feedback! */
-    pid_t self_pid = getpid();
-    NSMutableArray<SCRunningApplication *> *excludedApps = [NSMutableArray arrayWithCapacity:1];
-    for (SCRunningApplication *app in content.applications) {
-        if (app.processID == self_pid) {
-            [excludedApps addObject:app];
-        }
-    }
-
-    filter = [[SCContentFilter alloc] initWithDisplay:matchedDisplay
-                                excludingApplications:excludedApps
-                                     exceptingWindows:@[]];
-
-    if (filter) {
-        CFAbsoluteTime ts = CFAbsoluteTimeGetCurrent();
-        dispatch_sync(shield_capture_cache_queue(), ^{
-            g_cached_filter = filter;
-            g_cached_display_id = target_id;
-            g_cached_filter_ts = ts;
-        });
-    }
-    return filter;
-}
-
-static void shield_invalidate_capture_cache(void) {
-    dispatch_sync(shield_capture_cache_queue(), ^{
-        g_cached_filter = nil;
-        g_cached_display_id = 0;
-        g_cached_filter_ts = 0.0;
-    });
-}
-
-int32_t shield_capture_display(
-    uint32_t display_mode,
-    uint32_t max_dim,
-    uint8_t *out_rgba,
-    uint64_t out_cap,
-    float *out_disp_x,
-    float *out_disp_y,
-    float *out_disp_w,
-    float *out_disp_h,
-    uint32_t *out_img_w,
-    uint32_t *out_img_h,
-    float *out_scale
-) {
-    if (!out_rgba || !out_disp_x || !out_disp_y || !out_disp_w || !out_disp_h ||
-        !out_img_w || !out_img_h || !out_scale) {
-        return -1;
-    }
-
-    if (!CGPreflightScreenCaptureAccess()) {
-        return -2;
-    }
-
-    if (@available(macOS 14.0, *)) {
-        @autoreleasepool {
-            CGDirectDisplayID disp_id = shield_pick_target_display(display_mode);
-            CGRect bounds = CGDisplayBounds(disp_id);
-            if (bounds.size.width <= 0.0 || bounds.size.height <= 0.0) {
-                return -4;
-            }
-            float scale = shield_display_backing_scale(disp_id);
-
-            /* Compute target pixel size: default 1x logical points, clamped to max_dim if set */
-            double tw = round(bounds.size.width);
-            double th = round(bounds.size.height);
-            if (max_dim > 0) {
-                double m = (tw > th) ? tw : th;
-                if (m > (double)max_dim) {
-                    double ratio = (double)max_dim / m;
-                    tw = round(tw * ratio);
-                    th = round(th * ratio);
-                }
-            }
-            uint32_t target_w = (tw >= 1.0) ? (uint32_t)tw : 1u;
-            uint32_t target_h = (th >= 1.0) ? (uint32_t)th : 1u;
-
-            *out_disp_x = (float)bounds.origin.x;
-            *out_disp_y = (float)bounds.origin.y;
-            *out_disp_w = (float)bounds.size.width;
-            *out_disp_h = (float)bounds.size.height;
-            *out_img_w  = target_w;
-            *out_img_h  = target_h;
-            *out_scale  = scale;
-
-            uint64_t required = (uint64_t)target_w * (uint64_t)target_h * 4uLL;
-            if (out_cap < required) {
-                return -3;
-            }
-
-            SCContentFilter *filter = shield_get_or_build_filter(disp_id);
-            if (!filter) {
-                return -4;
-            }
-
-            SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
-            cfg.width = (size_t)target_w;
-            cfg.height = (size_t)target_h;
-            cfg.showsCursor = NO;
-            cfg.scalesToFit = YES;
-            cfg.pixelFormat = kCVPixelFormatType_32BGRA;
-            cfg.captureResolution = SCCaptureResolutionNominal;
-
-            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-            __block CGImageRef captured = NULL;
-            __block BOOL hadError = NO;
-
-            [SCScreenshotManager captureImageWithFilter:filter
-                                          configuration:cfg
-                                      completionHandler:^(CGImageRef _Nullable image,
-                                                          NSError * _Nullable error) {
-                if (image && !error) {
-                    captured = CGImageRetain(image);
-                } else {
-                    hadError = YES;
-                }
-                dispatch_semaphore_signal(sem);
-            }];
-
-            if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC)) != 0) {
-                shield_invalidate_capture_cache();
-                return -4;
-            }
-
-            if (hadError || !captured) {
-                if (captured) CGImageRelease(captured);
-                shield_invalidate_capture_cache();
-                return -4;
-            }
-
-            /* Blit captured CGImage directly into caller's sRGB RGBA8 buffer (top-left origin). */
-            CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-            if (!cs) {
-                cs = CGColorSpaceCreateDeviceRGB();
-            }
-            CGBitmapInfo bi = (CGBitmapInfo)(kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
-            CGContextRef ctx = CGBitmapContextCreate(
-                out_rgba,
-                (size_t)target_w,
-                (size_t)target_h,
-                8u,
-                (size_t)target_w * 4u,
-                cs,
-                bi
-            );
-            CGColorSpaceRelease(cs);
-
-            if (!ctx) {
-                CGImageRelease(captured);
-                return -4;
-            }
-
-            CGContextSetInterpolationQuality(ctx, kCGInterpolationLow);
-            CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, (CGFloat)target_w, (CGFloat)target_h), captured);
-            CGContextRelease(ctx);
-            CGImageRelease(captured);
-
-            atomic_store_explicit(&g_last_captured_display_id, (uint32_t)disp_id, memory_order_release);
-            return 0;
-        }
-    }
-    return -5;
-}
-
-/* ============================================================================
- * 4. Click-Through, Capture-Invisible Floating Blur Overlay
- * ============================================================================ */
-
-/* Precomputed 128x128 8-bit DeviceGray masks for hardware-interpolated feathered shapes.
- * In Quartz2D CGContextClipToMask with DeviceGray+kCGImageAlphaNone:
- *   255 (white) = keep / opaque paint
- *     0 (black) = clip out / transparent
- */
-static CGImageRef shield_make_feathered_mask(float p_exp, float inner_r, float outer_r) {
-    const size_t N = 128u;
-    uint8_t *buf = (uint8_t *)malloc(N * N);
-    if (!buf) return NULL;
-
-    for (size_t y = 0; y < N; y++) {
-        float ny = ((((float)y + 0.5f) / (float)N) * 2.0f - 1.0f) * outer_r;
-        float ay = fabsf(ny);
-        for (size_t x = 0; x < N; x++) {
-            float nx = ((((float)x + 0.5f) / (float)N) * 2.0f - 1.0f) * outer_r;
-            float ax = fabsf(nx);
-            float d = (p_exp == 2.0f)
-                ? sqrtf(ax * ax + ay * ay)
-                : cbrtf(ax * ax * ax + ay * ay * ay);
-            float a = 1.0f - shield_smoothstep(inner_r, outer_r, d);
-            int v = (int)lrintf(shield_clampf(a, 0.0f, 1.0f) * 255.0f);
-            buf[y * N + x] = (uint8_t)v;
-        }
-    }
-
-    CFDataRef data = CFDataCreate(kCFAllocatorDefault, buf, (CFIndex)(N * N));
-    free(buf);
-    if (!data) return NULL;
-
-    CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
-    CFRelease(data);
-    if (!provider) return NULL;
-
-    CGColorSpaceRef gray = CGColorSpaceCreateDeviceGray();
-    CGImageRef img = CGImageCreate(
-        N, N, 8u, 8u, N,
-        gray,
-        (CGBitmapInfo)kCGImageAlphaNone,
-        provider,
-        NULL,
-        true,
-        kCGRenderingIntentDefault
-    );
-    CGColorSpaceRelease(gray);
-    CGDataProviderRelease(provider);
-    return img;
-}
-
-static CGImageRef shield_region_superellipse_mask(void) {
-    static CGImageRef mask = NULL;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        /* Exact match to blur.blood: p=3 superellipse, core <= 0.78, feathered out to 1.15 */
-        mask = shield_make_feathered_mask(3.0f, 0.78f, 1.15f);
-    });
-    return mask;
-}
-
-static CGImageRef shield_bubble_oval_mask(void) {
-    static CGImageRef mask = NULL;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        /* Exact match to blur.blood: p=3 bubble shield, core <= 0.88, feathered to 1.06 */
-        mask = shield_make_feathered_mask(3.0f, 0.88f, 1.06f);
-    });
-    return mask;
-}
-
-static CGImageRef shield_face_ellipse_mask(void) {
-    static CGImageRef mask = NULL;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        /* Exact match to blur.blood: p=2 face ellipse, core <= 0.82, feathered to 1.05 */
-        mask = shield_make_feathered_mask(2.0f, 0.82f, 1.05f);
-    });
-    return mask;
-}
-
-static CGImageRef shield_create_cgimage_from_rgba(const uint8_t *rgba, uint32_t w, uint32_t h) {
-    if (!rgba || w == 0 || h == 0) return NULL;
-    size_t byte_len = (size_t)w * (size_t)h * 4u;
-    CFDataRef data = CFDataCreate(kCFAllocatorDefault, rgba, (CFIndex)byte_len);
-    if (!data) return NULL;
-    CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
-    CFRelease(data);
-    if (!provider) return NULL;
-
-    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    if (!cs) cs = CGColorSpaceCreateDeviceRGB();
-    CGBitmapInfo bi = (CGBitmapInfo)(kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
-    CGImageRef img = CGImageCreate(
-        (size_t)w, (size_t)h, 8u, 32u, (size_t)w * 4u,
-        cs, bi, provider, NULL, true, kCGRenderingIntentDefault
-    );
-    CGColorSpaceRelease(cs);
-    CGDataProviderRelease(provider);
-    return img;
-}
-
-/* Creates a downsampled CGImage (~12px blocks in view space) for crisp mosaic rendering. */
-static CGImageRef shield_create_mosaic_cgimage(CGImageRef src, uint32_t w, uint32_t h) {
-    if (!src || w == 0 || h == 0) return NULL;
-    uint32_t mw = w / 14u;
-    uint32_t mh = h / 14u;
-    if (mw < 4u) mw = 4u;
-    if (mh < 4u) mh = 4u;
-
-    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    if (!cs) cs = CGColorSpaceCreateDeviceRGB();
-    CGBitmapInfo bi = (CGBitmapInfo)(kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
-    CGContextRef ctx = CGBitmapContextCreate(NULL, mw, mh, 8u, (size_t)mw * 4u, cs, bi);
-    CGColorSpaceRelease(cs);
-    if (!ctx) return NULL;
-
-    CGContextSetInterpolationQuality(ctx, kCGInterpolationMedium);
-    CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, (CGFloat)mw, (CGFloat)mh), src);
-    CGImageRef small = CGBitmapContextCreateImage(ctx);
-    CGContextRelease(ctx);
-    return small;
-}
-
-/* Draws a CGImage right-side-up inside a flipped (top-left origin) Quartz context. */
-static void shield_draw_image_flipped(CGContextRef ctx, CGRect dstRect, CGImageRef img) {
-    if (!ctx || !img) return;
-    CGContextSaveGState(ctx);
-    CGContextTranslateCTM(ctx, 0.0, dstRect.origin.y * 2.0 + dstRect.size.height);
-    CGContextScaleCTM(ctx, 1.0, -1.0);
-    CGContextDrawImage(ctx, dstRect, img);
-    CGContextRestoreGState(ctx);
-}
-
-static CGRect shield_expanded_region_rect(float x1, float y1, float x2, float y2, float sx, float sy) {
-    float cx = (x1 + x2) * 0.5f;
-    float cy = (y1 + y2) * 0.5f;
-    float rx = fmaxf(8.0f, (x2 - x1) * 0.54f) * 1.15f;
-    float ry = fmaxf(8.0f, (y2 - y1) * 0.54f) * 1.15f;
-    return CGRectMake(
-        (CGFloat)((cx - rx) * sx),
-        (CGFloat)((cy - ry) * sy),
-        (CGFloat)(rx * 2.0f * sx),
-        (CGFloat)(ry * 2.0f * sy)
-    );
-}
-
-/* Core shared renderer used by BOTH ShieldOverlayView (-drawRect:) AND shield_overlay_render_offscreen.
- * Expects ctx to be in flipped top-left origin coordinates of size dstSize. */
-static void shield_draw_overlay_into_context(
-    CGContextRef ctx,
-    CGSize dstSize,
-    CGImageRef blurredImg,
-    CGImageRef mosaicImg,
-    uint32_t imgW,
-    uint32_t imgH,
-    const float *regionRects,
-    uint32_t regionCount,
-    const float *shieldRects,
-    const int32_t *shieldKinds,
-    uint32_t shieldCount,
-    int32_t styleMode,
-    int32_t showDebug,
-    float opacity
-) {
-    if (!ctx || dstSize.width <= 0.0 || dstSize.height <= 0.0) return;
-    if (imgW == 0 || imgH == 0 || regionCount == 0 || !regionRects) return;
-
-    float sx = (float)(dstSize.width / (CGFloat)imgW);
-    float sy = (float)(dstSize.height / (CGFloat)imgH);
-    float alpha = shield_clampf(opacity, 0.0f, 1.0f);
-
-    /* Compute tight union bounding box of all regions so macOS only composites active pixels. */
-    CGRect unionRect = CGRectNull;
-    for (uint32_t i = 0; i < regionCount; i++) {
-        float x1 = regionRects[i * 4u + 0u];
-        float y1 = regionRects[i * 4u + 1u];
-        float x2 = regionRects[i * 4u + 2u];
-        float y2 = regionRects[i * 4u + 3u];
-        if (x2 <= x1 || y2 <= y1) continue;
-        CGRect er = shield_expanded_region_rect(x1, y1, x2, y2, sx, sy);
-        unionRect = CGRectUnion(unionRect, er);
-    }
-    CGRect fullRect = CGRectMake(0.0, 0.0, dstSize.width, dstSize.height);
-    unionRect = CGRectIntersection(CGRectIntegral(unionRect), fullRect);
-    if (CGRectIsEmpty(unionRect) || CGRectIsNull(unionRect)) return;
-
-    CGImageRef regionMask = shield_region_superellipse_mask();
-    CGImageRef bubbleMask = shield_bubble_oval_mask();
-    CGImageRef faceMask   = shield_face_ellipse_mask();
-
-    /* Begin tightly-bounded transparency layer so shield punch-outs (DestinationOut)
-     * erase ONLY our blur patches and leave the rest of the window 100% transparent. */
-    CGContextSaveGState(ctx);
-    CGContextSetAlpha(ctx, (CGFloat)alpha);
-    CGContextBeginTransparencyLayerWithRect(ctx, unionRect, NULL);
-
-    for (uint32_t i = 0; i < regionCount; i++) {
-        float x1 = regionRects[i * 4u + 0u];
-        float y1 = regionRects[i * 4u + 1u];
-        float x2 = regionRects[i * 4u + 2u];
-        float y2 = regionRects[i * 4u + 3u];
-        if (x2 <= x1 || y2 <= y1) continue;
-
-        CGRect patchRect = shield_expanded_region_rect(x1, y1, x2, y2, sx, sy);
-
-        CGContextSaveGState(ctx);
-        if (regionMask) {
-            CGContextClipToMask(ctx, patchRect, regionMask);
-        } else {
-            CGContextClipToRect(ctx, patchRect);
-        }
-
-        if (styleMode == SHIELD_STYLE_BLUR && blurredImg) {
-            CGContextSetInterpolationQuality(ctx, kCGInterpolationMedium);
-            shield_draw_image_flipped(ctx, fullRect, blurredImg);
-        } else if (styleMode == SHIELD_STYLE_MOSAIC && mosaicImg) {
-            CGContextSetInterpolationQuality(ctx, kCGInterpolationNone);
-            shield_draw_image_flipped(ctx, fullRect, mosaicImg);
-        } else if (styleMode == SHIELD_STYLE_SOFT_DIM) {
-            /* Dark charcoal veil matching dark-mode manga readers */
-            CGContextSetRGBFillColor(ctx, 0.095, 0.098, 0.115, 0.94);
-            CGContextFillRect(ctx, patchRect);
-        } else {
-            /* SHIELD_STYLE_FROSTED_STEAM (also graceful fallback if blurredImg == NULL) */
-            if (blurredImg) {
-                CGContextSetInterpolationQuality(ctx, kCGInterpolationMedium);
-                shield_draw_image_flipped(ctx, fullRect, blurredImg);
-            }
-            CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-            if (!cs) cs = CGColorSpaceCreateDeviceRGB();
-            const CGFloat comps[8] = {
-                0.985, 0.985, 0.992, blurredImg ? 0.86 : 0.96,
-                0.935, 0.942, 0.960, blurredImg ? 0.62 : 0.88
-            };
-            const CGFloat locs[2] = { 0.0, 1.0 };
-            CGGradientRef grad = CGGradientCreateWithColorComponents(cs, comps, locs, 2u);
-            if (grad) {
-                CGPoint center = CGPointMake(CGRectGetMidX(patchRect), CGRectGetMidY(patchRect));
-                CGFloat rad = 0.55 * fmax(patchRect.size.width, patchRect.size.height);
-                CGContextDrawRadialGradient(ctx, grad, center, 0.0, center, rad,
-                                            kCGGradientDrawsAfterEndLocation);
-                CGGradientRelease(grad);
-            }
-            CGColorSpaceRelease(cs);
-        }
-
-        CGContextRestoreGState(ctx);
-    }
-
-    /* Subtract keep-clear shields (speech bubbles, text boxes, character faces) via DestinationOut! */
-    if (shieldCount > 0 && shieldRects) {
-        CGContextSaveGState(ctx);
-        CGContextSetBlendMode(ctx, kCGBlendModeDestinationOut);
-        CGContextSetRGBFillColor(ctx, 0.0, 0.0, 0.0, 1.0);
-
-        for (uint32_t s = 0; s < shieldCount; s++) {
-            float x1 = shieldRects[s * 4u + 0u];
-            float y1 = shieldRects[s * 4u + 1u];
-            float x2 = shieldRects[s * 4u + 2u];
-            float y2 = shieldRects[s * 4u + 3u];
-            if (x2 <= x1 || y2 <= y1) continue;
-
-            int32_t kind = shieldKinds ? shieldKinds[s] : SHIELD_KIND_BUBBLE;
-            if (kind == SHIELD_KIND_BUBBLE) {
-                float cx = (x1 + x2) * 0.5f;
-                float cy = (y1 + y2) * 0.5f;
-                float rx = fmaxf(6.0f, (x2 - x1) * 0.50f + 4.0f) * 1.06f;
-                float ry = fmaxf(6.0f, (y2 - y1) * 0.50f + 4.0f) * 1.06f;
-                CGRect br = CGRectMake((CGFloat)((cx - rx) * sx),
-                                       (CGFloat)((cy - ry) * sy),
-                                       (CGFloat)(rx * 2.0f * sx),
-                                       (CGFloat)(ry * 2.0f * sy));
-                if (!CGRectIntersectsRect(br, unionRect)) continue;
-                CGContextSaveGState(ctx);
-                if (bubbleMask) {
-                    CGContextClipToMask(ctx, br, bubbleMask);
-                    CGContextFillRect(ctx, br);
-                } else {
-                    CGContextFillEllipseInRect(ctx, br);
-                }
-                CGContextRestoreGState(ctx);
-            } else if (kind == SHIELD_KIND_FACE) {
-                float cx = (x1 + x2) * 0.5f;
-                float cy = (y1 + y2) * 0.5f;
-                float rx = fmaxf(6.0f, (x2 - x1) * 0.44f) * 1.05f;
-                float ry = fmaxf(6.0f, (y2 - y1) * 0.44f) * 1.05f;
-                CGRect fr = CGRectMake((CGFloat)((cx - rx) * sx),
-                                       (CGFloat)((cy - ry) * sy),
-                                       (CGFloat)(rx * 2.0f * sx),
-                                       (CGFloat)(ry * 2.0f * sy));
-                if (!CGRectIntersectsRect(fr, unionRect)) continue;
-                CGContextSaveGState(ctx);
-                if (faceMask) {
-                    CGContextClipToMask(ctx, fr, faceMask);
-                    CGContextFillRect(ctx, fr);
-                } else {
-                    CGContextFillEllipseInRect(ctx, fr);
-                }
-                CGContextRestoreGState(ctx);
-            } else {
-                /* SHIELD_KIND_TEXT: padded rounded rect punched cleanly out with soft feather */
-                float pad = 6.0f;
-                CGRect tr = CGRectMake((CGFloat)((x1 - pad) * sx),
-                                       (CGFloat)((y1 - pad) * sy),
-                                       (CGFloat)(((x2 - x1) + pad * 2.0f) * sx),
-                                       (CGFloat)(((y2 - y1) + pad * 2.0f) * sy));
-                if (!CGRectIntersectsRect(CGRectInset(tr, -8.0, -8.0), unionRect)) continue;
-                CGFloat rad = fmin(6.0, 0.25 * fmin(tr.size.width, tr.size.height));
-                CGPathRef path = CGPathCreateWithRoundedRect(tr, rad, rad, NULL);
-                if (path) {
-                    CGContextSaveGState(ctx);
-                    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-                    const CGFloat sc[4] = { 0.0, 0.0, 0.0, 1.0 };
-                    CGColorRef shadowCol = CGColorCreate(cs, sc);
-                    CGContextSetShadowWithColor(ctx, CGSizeZero, 4.0, shadowCol);
-                    CGContextAddPath(ctx, path);
-                    CGContextFillPath(ctx);
-                    CGColorRelease(shadowCol);
-                    CGColorSpaceRelease(cs);
-                    CGContextRestoreGState(ctx);
-                    CGPathRelease(path);
-                }
-            }
-        }
-        CGContextRestoreGState(ctx);
-    }
-
-    CGContextEndTransparencyLayer(ctx);
-    CGContextRestoreGState(ctx);
-
-    /* Optional crisp diagnostic outlines (rendered outside transparency layer so always readable). */
-    if (showDebug) {
-        CGContextSaveGState(ctx);
-        CGContextSetLineWidth(ctx, 2.0);
-        const CGFloat dash[2] = { 6.0, 4.0 };
-        CGContextSetLineDash(ctx, 0.0, dash, 2u);
-        CGContextSetRGBStrokeColor(ctx, 1.0, 0.25, 0.35, 0.92);
-        for (uint32_t i = 0; i < regionCount; i++) {
-            float x1 = regionRects[i * 4u + 0u];
-            float y1 = regionRects[i * 4u + 1u];
-            float x2 = regionRects[i * 4u + 2u];
-            float y2 = regionRects[i * 4u + 3u];
-            if (x2 <= x1 || y2 <= y1) continue;
-            CGRect r = CGRectMake((CGFloat)(x1 * sx), (CGFloat)(y1 * sy),
-                                  (CGFloat)((x2 - x1) * sx), (CGFloat)((y2 - y1) * sy));
-            CGContextStrokeRect(ctx, r);
-        }
-
-        CGContextSetLineDash(ctx, 0.0, NULL, 0u);
-        for (uint32_t s = 0; s < shieldCount && shieldRects; s++) {
-            float x1 = shieldRects[s * 4u + 0u];
-            float y1 = shieldRects[s * 4u + 1u];
-            float x2 = shieldRects[s * 4u + 2u];
-            float y2 = shieldRects[s * 4u + 3u];
-            if (x2 <= x1 || y2 <= y1) continue;
-            int32_t kind = shieldKinds ? shieldKinds[s] : SHIELD_KIND_BUBBLE;
-            CGRect r = CGRectMake((CGFloat)(x1 * sx), (CGFloat)(y1 * sy),
-                                  (CGFloat)((x2 - x1) * sx), (CGFloat)((y2 - y1) * sy));
-            if (kind == SHIELD_KIND_BUBBLE) {
-                CGContextSetRGBStrokeColor(ctx, 0.10, 0.85, 0.95, 0.90);
-                CGContextStrokeEllipseInRect(ctx, r);
-            } else if (kind == SHIELD_KIND_FACE) {
-                CGContextSetRGBStrokeColor(ctx, 1.0, 0.78, 0.15, 0.90);
-                CGContextStrokeEllipseInRect(ctx, r);
-            } else {
-                CGContextSetRGBStrokeColor(ctx, 0.20, 0.92, 0.45, 0.90);
-                CGContextStrokeRect(ctx, r);
-            }
-        }
-        CGContextRestoreGState(ctx);
-    }
-}
-
-/* Immutable snapshot owned by ShieldOverlayView (ARC cleans up all buffers & CGImages). */
-@interface ShieldOverlaySnapshot : NSObject {
-@public
-    CGImageRef _blurredImg;
-    CGImageRef _mosaicImg;
-    uint32_t   _imgW;
-    uint32_t   _imgH;
-    float     *_regionRects;
-    uint32_t   _regionCount;
-    float     *_shieldRects;
-    int32_t   *_shieldKinds;
-    uint32_t   _shieldCount;
-    int32_t    _styleMode;
-    int32_t    _showDebug;
-    float      _opacity;
-}
-@end
-
-@implementation ShieldOverlaySnapshot
-- (void)dealloc {
-    if (_blurredImg) CGImageRelease(_blurredImg);
-    if (_mosaicImg)  CGImageRelease(_mosaicImg);
-    free(_regionRects);
-    free(_shieldRects);
-    free(_shieldKinds);
-}
-@end
-
-@interface ShieldOverlayView : NSView
-@property (nonatomic, strong) ShieldOverlaySnapshot *snapshot;
-@end
-
-@implementation ShieldOverlayView
-
-- (BOOL)isFlipped {
-    return YES;
-}
-
-- (BOOL)isOpaque {
-    return NO;
-}
-
-- (NSView *)hitTest:(NSPoint)point {
-    (void)point;
-    return nil; /* Extra click-through guard */
-}
-
-- (void)drawRect:(NSRect)dirtyRect {
-    (void)dirtyRect;
-    CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
-    if (!ctx) return;
-
-    CGContextClearRect(ctx, NSRectToCGRect(self.bounds));
-
-    ShieldOverlaySnapshot *snap = self.snapshot;
-    if (!snap || snap->_regionCount == 0) return;
-
-    shield_draw_overlay_into_context(
-        ctx,
-        NSSizeToCGSize(self.bounds.size),
-        snap->_blurredImg,
-        snap->_mosaicImg,
-        snap->_imgW,
-        snap->_imgH,
-        snap->_regionRects,
-        snap->_regionCount,
-        snap->_shieldRects,
-        snap->_shieldKinds,
-        snap->_shieldCount,
-        snap->_styleMode,
-        snap->_showDebug,
-        snap->_opacity
-    );
-}
-
-@end
-
-@interface ShieldOverlayWindow : NSWindow
-@end
-
-@implementation ShieldOverlayWindow
-- (BOOL)canBecomeKeyWindow { return NO; }
-- (BOOL)canBecomeMainWindow { return NO; }
-@end
-
-static ShieldOverlayWindow *g_overlay_win = nil;
-static ShieldOverlayView   *g_overlay_view = nil;
-
-static NSScreen *shield_screen_for_display_id(CGDirectDisplayID disp_id) {
-    if (disp_id != 0) {
-        for (NSScreen *scr in [NSScreen screens]) {
-            NSNumber *num = scr.deviceDescription[@"NSScreenNumber"];
-            if (num && (CGDirectDisplayID)[num unsignedIntValue] == disp_id) {
-                return scr;
-            }
-        }
-    }
-    return [NSScreen mainScreen] ?: [[NSScreen screens] firstObject];
-}
-
-static void shield_ensure_overlay_window_on_main(CGDirectDisplayID disp_id) {
-    if (!NSApp) {
-        (void)[NSApplication sharedApplication];
-    }
-    NSScreen *screen = shield_screen_for_display_id(disp_id);
-    NSRect frame = screen ? screen.frame : NSMakeRect(0.0, 0.0, 1280.0, 800.0);
-
-    if (!g_overlay_win) {
-        ShieldOverlayWindow *win = [[ShieldOverlayWindow alloc]
-            initWithContentRect:frame
-                      styleMask:NSWindowStyleMaskBorderless
-                        backing:NSBackingStoreBuffered
-                          defer:NO];
-        win.opaque = NO;
-        win.backgroundColor = [NSColor clearColor];
-        win.hasShadow = NO;
-        win.ignoresMouseEvents = YES;
-        win.hidesOnDeactivate = NO;
-        win.releasedWhenClosed = NO;
-        win.level = NSStatusWindowLevel + 1;
-        win.collectionBehavior =
-            NSWindowCollectionBehaviorCanJoinAllSpaces |
-            NSWindowCollectionBehaviorStationary |
-            NSWindowCollectionBehaviorFullScreenAuxiliary |
-            NSWindowCollectionBehaviorIgnoresCycle;
-        /* Capture-invisible: macOS window server excludes this window from all screen captures! */
-        win.sharingType = NSWindowSharingNone;
-
-        ShieldOverlayView *view = [[ShieldOverlayView alloc]
-            initWithFrame:NSMakeRect(0.0, 0.0, frame.size.width, frame.size.height)];
-        view.wantsLayer = YES;
-        view.layer.backgroundColor = CGColorGetConstantColor(kCGColorClear);
-        view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-
-        win.contentView = view;
-        g_overlay_win = win;
-        g_overlay_view = view;
-    } else if (!NSEqualRects(g_overlay_win.frame, frame)) {
-        [g_overlay_win setFrame:frame display:NO];
-        g_overlay_view.frame = NSMakeRect(0.0, 0.0, frame.size.width, frame.size.height);
-    }
-}
-
-int32_t shield_overlay_update(
-    const uint8_t *blurred_rgba,
-    uint32_t img_w,
-    uint32_t img_h,
-    const float *region_rects,
-    uint32_t region_count,
-    const float *shield_rects,
-    const int32_t *shield_kinds,
-    uint32_t shield_count,
-    int32_t style_mode,
-    int32_t show_debug,
-    float opacity
-) {
-    if (region_count == 0 || !region_rects || img_w == 0 || img_h == 0) {
-        shield_overlay_clear();
-        return 0;
-    }
-
-    @autoreleasepool {
-        /* Copy all caller buffers immediately so caller can free/reuse buffers right after return. */
-        ShieldOverlaySnapshot *snap = [[ShieldOverlaySnapshot alloc] init];
-        snap->_imgW = img_w;
-        snap->_imgH = img_h;
-        snap->_regionCount = region_count;
-        snap->_shieldCount = (shield_rects && shield_count > 0) ? shield_count : 0u;
-        snap->_styleMode = style_mode;
-        snap->_showDebug = show_debug;
-        snap->_opacity = shield_clampf(opacity, 0.0f, 1.0f);
-
-        size_t reg_bytes = (size_t)region_count * 4u * sizeof(float);
-        snap->_regionRects = (float *)malloc(reg_bytes);
-        if (!snap->_regionRects) return -1;
-        memcpy(snap->_regionRects, region_rects, reg_bytes);
-
-        if (snap->_shieldCount > 0) {
-            size_t sh_bytes = (size_t)snap->_shieldCount * 4u * sizeof(float);
-            snap->_shieldRects = (float *)malloc(sh_bytes);
-            if (!snap->_shieldRects) return -1;
-            memcpy(snap->_shieldRects, shield_rects, sh_bytes);
-
-            if (shield_kinds) {
-                size_t sk_bytes = (size_t)snap->_shieldCount * sizeof(int32_t);
-                snap->_shieldKinds = (int32_t *)malloc(sk_bytes);
-                if (!snap->_shieldKinds) return -1;
-                memcpy(snap->_shieldKinds, shield_kinds, sk_bytes);
-            }
-        }
-
-        if (blurred_rgba) {
-            snap->_blurredImg = shield_create_cgimage_from_rgba(blurred_rgba, img_w, img_h);
-            if (style_mode == SHIELD_STYLE_MOSAIC && snap->_blurredImg) {
-                snap->_mosaicImg = shield_create_mosaic_cgimage(snap->_blurredImg, img_w, img_h);
-            }
-        }
-
-        CGDirectDisplayID disp_id = (CGDirectDisplayID)atomic_load_explicit(
-            &g_last_captured_display_id, memory_order_acquire);
-
-        shield_run_main_async(^{
-            @autoreleasepool {
-                shield_ensure_overlay_window_on_main(disp_id);
-                if (!g_overlay_win || !g_overlay_view) return;
-                g_overlay_view.snapshot = snap;
-                [g_overlay_view setNeedsDisplay:YES];
-                if (!g_overlay_win.isVisible) {
-                    [g_overlay_win orderFrontRegardless];
-                }
-            }
-        });
-        return 0;
-    }
-}
-
-void shield_overlay_clear(void) {
-    shield_run_main_async(^{
-        @autoreleasepool {
-            if (g_overlay_view) {
-                g_overlay_view.snapshot = nil;
-                [g_overlay_view setNeedsDisplay:YES];
-            }
-            if (g_overlay_win && g_overlay_win.isVisible) {
-                [g_overlay_win orderOut:nil];
-            }
-        }
-    });
-}
-
 void shield_overlay_shutdown(void) {
-    shield_invalidate_capture_cache();
-    shield_run_main_sync(^{
-        @autoreleasepool {
-            if (g_overlay_view) {
-                g_overlay_view.snapshot = nil;
-            }
-            if (g_overlay_win) {
-                [g_overlay_win orderOut:nil];
-                [g_overlay_win close];
-                g_overlay_win = nil;
-            }
-            g_overlay_view = nil;
-        }
-    });
-}
-
-int32_t shield_overlay_render_offscreen(
-    const uint8_t *blurred_rgba,
-    uint32_t img_w,
-    uint32_t img_h,
-    const float *region_rects,
-    uint32_t region_count,
-    const float *shield_rects,
-    const int32_t *shield_kinds,
-    uint32_t shield_count,
-    int32_t style_mode,
-    int32_t show_debug,
-    float opacity,
-    uint8_t *out_overlay_rgba,
-    uint64_t out_cap
-) {
-    if (!out_overlay_rgba || img_w == 0 || img_h == 0) return -1;
-    uint64_t required = (uint64_t)img_w * (uint64_t)img_h * 4uLL;
-    if (out_cap < required) return -3;
-
-    memset(out_overlay_rgba, 0, (size_t)required);
-    if (region_count == 0 || !region_rects) return 0;
-
-    @autoreleasepool {
-        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-        if (!cs) cs = CGColorSpaceCreateDeviceRGB();
-        CGBitmapInfo bi = (CGBitmapInfo)(kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
-        CGContextRef ctx = CGBitmapContextCreate(
-            out_overlay_rgba,
-            (size_t)img_w,
-            (size_t)img_h,
-            8u,
-            (size_t)img_w * 4u,
-            cs,
-            bi
-        );
-        CGColorSpaceRelease(cs);
-        if (!ctx) return -4;
-
-        /* Flip CTM to match ShieldOverlayView (-isFlipped == YES, top-left origin). */
-        CGContextTranslateCTM(ctx, 0.0, (CGFloat)img_h);
-        CGContextScaleCTM(ctx, 1.0, -1.0);
-
-        CGImageRef blurImg = blurred_rgba
-            ? shield_create_cgimage_from_rgba(blurred_rgba, img_w, img_h) : NULL;
-        CGImageRef mosImg = (style_mode == SHIELD_STYLE_MOSAIC && blurImg)
-            ? shield_create_mosaic_cgimage(blurImg, img_w, img_h) : NULL;
-
-        shield_draw_overlay_into_context(
-            ctx,
-            CGSizeMake((CGFloat)img_w, (CGFloat)img_h),
-            blurImg,
-            mosImg,
-            img_w,
-            img_h,
-            region_rects,
-            region_count,
-            shield_rects,
-            shield_kinds,
-            shield_count,
-            style_mode,
-            show_debug,
-            opacity
-        );
-
-        if (mosImg)  CGImageRelease(mosImg);
-        if (blurImg) CGImageRelease(blurImg);
-        CGContextRelease(ctx);
-        return 0;
-    }
+    /* Legacy no-op: live overlay is owned by mango_engine_macos.m */
 }

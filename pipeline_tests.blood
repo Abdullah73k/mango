@@ -32,10 +32,17 @@ test "nms keeps separate breasts and crotch and male-chest veto drops male chest
     assert kept[1].kind == .Crotch
 
     let male_boxes: Vec<Rect> = [Rect { x1: 110.0, y1: 105.0, x2: 235.0, y2: 215.0 }]
-    let (vetoed_out, n_veto) = apply_male_chest_veto(move kept, male_boxes.view_of(), 0.25)
+    let empty_lows: Vec<Rect> = []
+    let (vetoed_out, n_veto) = apply_male_chest_veto(kept.clone(), male_boxes.view_of(), empty_lows.view_of(), 0.25)
     assert n_veto == 1u64
     assert vetoed_out.len() == 1
     assert vetoed_out[0].kind == .Crotch
+
+    // Anatomical exemption: nude character with lower-body cue directly underneath is NOT vetoed.
+    let low_below: Vec<Rect> = [Rect { x1: 120.0, y1: 280.0, x2: 220.0, y2: 360.0 }]
+    let (exempt_out, n_veto_ex) = apply_male_chest_veto(move kept, male_boxes.view_of(), low_below.view_of(), 0.25)
+    assert n_veto_ex == 0u64
+    assert exempt_out.len() == 2
 }
 
 test "styled censor blurs explicit region while preserving speech bubble and torso gap" {
@@ -80,20 +87,129 @@ test "AppConfig JSON roundtrip, defaults, and sanitize bounds" {
     let cfg = default_app_config()
     assert cfg.protection.scroll_tracking
     assert cfg.detection.male_chest_veto
-    assert cfg.appearance.accent == .Mango
+    assert cfg.appearance.accent == .Cobalt
     cfg.detection.gate_thresh = 0.01
+    cfg.detection.det_thresh = 0.99
+    cfg.detection.panel_det_thresh = 0.05
+    cfg.detection.shields.bubble_thresh = 0.01
     cfg.blur.radius = 999u32
+    cfg.blur.feather_px = 999u32
+    cfg.blur.padding_px = -100i32
+    cfg.blur.mosaic_block_size = 1u32
+    cfg.blur.dim_opacity = 0.01
+    cfg.blur.jpeg_quality = 10u32
+    cfg.system.ort_threads = 99u32
+    cfg.protection.scroll_guard_hold_ms = 5u32
     cfg.appearance.accent = .Violet
     cfg.blur.style = .FrostedSteam
     let clean = sanitize_app_config(move cfg)
-    assert clean.detection.gate_thresh >= 0.10
-    assert clean.blur.radius <= 48u32
+    assert clean.detection.gate_thresh == 0.05
+    assert clean.detection.det_thresh == 0.90
+    assert clean.detection.panel_det_thresh == 0.20
+    assert clean.detection.shields.bubble_thresh == 0.15
+    assert clean.blur.radius == 48u32
+    assert clean.blur.feather_px == 36u32
+    assert clean.blur.padding_px == -12i32
+    assert clean.blur.mosaic_block_size == 6u32
+    assert clean.blur.dim_opacity == 0.30
+    assert clean.blur.jpeg_quality == 60u32
+    assert clean.system.ort_threads == 12u32
+    assert clean.protection.scroll_guard_hold_ms == 50u32
     let encoded = std.json.encode<AppConfig>(clean)
     let decoded = std.json.decode<AppConfig>(encoded) catch {
         std.json.Bad { .. } => { assert false; default_app_config() }
     }
     assert decoded.appearance.accent == .Violet
     assert decoded.blur.style == .FrostedSteam
+    assert decoded.blur.radius == 48u32
+
+    // Ensure legacy AccentSwatch values (e.g. Mango) still decode cleanly.
+    let legacy = default_app_config()
+    legacy.appearance.accent = .Mango
+    let legacy_json = std.json.encode<AppConfig>(legacy)
+    let legacy_dec = std.json.decode<AppConfig>(legacy_json) catch {
+        std.json.Bad { .. } => { assert false; default_app_config() }
+    }
+    assert legacy_dec.appearance.accent == .Mango
+}
+
+test "sensitivity presets map cleanly between Light, Balanced, and Strict" {
+    let det = DetectionConfig {}
+    assert sensitivity_preset_index(det) == 1u64
+
+    apply_sensitivity_preset(mut det, 0u64)
+    assert det.gate_thresh == 0.25
+    assert det.det_thresh == 0.55
+    assert det.panel_det_thresh == 0.44
+    assert sensitivity_preset_index(det) == 0u64
+
+    apply_sensitivity_preset(mut det, 1u64)
+    assert det.gate_thresh == 0.15
+    assert det.det_thresh == 0.45
+    assert det.panel_det_thresh == 0.34
+    assert sensitivity_preset_index(det) == 1u64
+
+    apply_sensitivity_preset(mut det, 2u64)
+    assert det.gate_thresh == 0.10
+    assert det.det_thresh == 0.35
+    assert det.panel_det_thresh == 0.26
+    assert sensitivity_preset_index(det) == 2u64
+}
+
+test "save_app_config_to and load_app_config_from roundtrip atomically in TempDir" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mango-cfg-test") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let ok = true
+        let no_leftover_tmp = true
+        let bak_created = false
+        let io_ok = true
+        let dir = tmp.path()
+        let path = tmp.join("config.json") catch {
+            std.sys.IoError { .. } => { io_ok = false; "" }
+        }
+        if io_ok {
+            let cfg = default_app_config()
+            cfg.appearance.accent = .Emerald
+            cfg.blur.radius = 99u32
+            apply_sensitivity_preset(mut cfg.detection, 2u64)
+            save_app_config_to(path, cfg) catch {
+                std.sys.IoError { .. } => { io_ok = false }
+            }
+        }
+        if io_ok {
+            let entries = std.sys.Fs.list(dir) catch {
+                std.sys.IoError { .. } => { io_ok = false; [] }
+            }
+            for i in 0..entries.len() {
+                if entries[i].name.ends_with(".tmp") {
+                    no_leftover_tmp = false
+                }
+            }
+            let loaded = load_app_config_from(path)
+            ok = loaded.appearance.accent == .Emerald &&
+                loaded.blur.radius == 48u32 &&
+                sensitivity_preset_index(loaded.detection) == 2u64
+
+            // Corrupt JSON should fall back to defaults and move bad file to .bak.
+            std.sys.write_text(path, "{not valid json") catch {
+                std.sys.IoError { .. } => { io_ok = false }
+            }
+            if io_ok {
+                let fallback = load_app_config_from(path)
+                let bak_exists = std.sys.Fs.exists("${path}.bak") catch {
+                    std.sys.IoError { .. } => false
+                }
+                bak_created = bak_exists && fallback.appearance.accent == .Cobalt
+            }
+        }
+        std.r#test.TempDir.close_quiet(move tmp)
+        assert io_ok
+        assert no_leftover_tmp
+        assert ok
+        assert bak_created
+    }
 }
 
 test "headless Mango UI renders all 6 tabs with zero strict layout lint findings" {
@@ -104,7 +220,7 @@ test "headless Mango UI renders all 6 tabs with zero strict layout lint findings
         let scene = ui.Scene.open<AppMsg>(2048u64, 860.0, 620.0)
         scene.prefer(.Instant)
         let s = UiAppState {
-            cfg: default_app_config(),
+            config: default_app_config(),
             lab_models: OrtModels.empty(),
             engine_models_ready: true,
             screen_permission: false,

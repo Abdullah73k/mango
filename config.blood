@@ -1,6 +1,6 @@
 namespace noramlmanga
 
-pub const CONFIG_SCHEMA_VERSION: u32 = 3u32
+pub const CONFIG_SCHEMA_VERSION: u32 = 4u32
 
 @derive(std.Json, Eq, Show, Copy)
 pub enum BlurStyle {
@@ -206,7 +206,7 @@ pub struct ProtectionConfig {
 
 @derive(std.Json, Eq, Show, Copy)
 pub struct DetectionConfig {
-    pub gate_thresh: f32 = 0.35
+    pub gate_thresh: f32 = 0.15
     pub det_thresh: f32 = 0.45
     pub panel_det_thresh: f32 = 0.34
     pub force_detect: bool = false
@@ -246,7 +246,7 @@ pub struct SystemConfig {
 @derive(std.Json, Eq, Show, Copy)
 pub struct AppearanceConfig {
     pub theme: ThemeMode = .Dark
-    pub accent: AccentSwatch = .Mango
+    pub accent: AccentSwatch = .Cobalt
     pub reduced_motion: bool = false
 }
 
@@ -281,45 +281,84 @@ pub fn default_app_config() -> AppConfig {
     }
 }
 
-pub fn sanitize_app_config(move cfg: AppConfig) -> AppConfig {
-    cfg.detection.gate_thresh = std.f32.clamp(cfg.detection.gate_thresh, 0.10, 0.90)
-    cfg.detection.det_thresh = std.f32.clamp(cfg.detection.det_thresh, 0.20, 0.90)
-    cfg.detection.panel_det_thresh = std.f32.clamp(cfg.detection.panel_det_thresh, 0.20, 0.90)
-    cfg.detection.shields.bubble_thresh = std.f32.clamp(cfg.detection.shields.bubble_thresh, 0.15, 0.90)
-    cfg.blur.radius = std.num.clamp(cfg.blur.radius, 6u32, 48u32)
-    cfg.blur.feather_px = std.num.clamp(cfg.blur.feather_px, 0u32, 36u32)
-    cfg.blur.padding_px = std.num.clamp(cfg.blur.padding_px, -12i32, 40i32)
-    cfg.blur.mosaic_block_size = std.num.clamp(cfg.blur.mosaic_block_size, 6u32, 40u32)
-    cfg.blur.dim_opacity = std.f32.clamp(cfg.blur.dim_opacity, 0.30, 0.98)
-    cfg.blur.jpeg_quality = std.num.clamp(cfg.blur.jpeg_quality, 60u32, 100u32)
-    cfg.system.ort_threads = std.num.clamp(cfg.system.ort_threads, 1u32, 12u32)
-    cfg.protection.scroll_guard_hold_ms = std.num.clamp(cfg.protection.scroll_guard_hold_ms, 50u32, 800u32)
-    cfg
+priv fn abs_f32(x: f32) -> f32 {
+    if x < 0.0 { -x } else { x }
 }
 
-pub fn AppConfig.to_blur_config(cfg: AppConfig, fast_live: bool) -> BlurConfig {
+/// Returns the nearest sensitivity preset index: 0 = Light, 1 = Balanced, 2 = Strict.
+pub fn sensitivity_preset_index(det: DetectionConfig) -> u64 {
+    let d_light = abs_f32(det.gate_thresh - 0.25) + abs_f32(det.det_thresh - 0.55) + abs_f32(det.panel_det_thresh - 0.44)
+    let d_bal = abs_f32(det.gate_thresh - 0.15) + abs_f32(det.det_thresh - 0.45) + abs_f32(det.panel_det_thresh - 0.34)
+    let d_strict = abs_f32(det.gate_thresh - 0.10) + abs_f32(det.det_thresh - 0.35) + abs_f32(det.panel_det_thresh - 0.26)
+    if d_light <= d_bal && d_light <= d_strict {
+        0u64
+    } else if d_strict < d_bal && d_strict < d_light {
+        2u64
+    } else {
+        1u64
+    }
+}
+
+/// Applies sensitivity preset thresholds: 0 = Light, 1 = Balanced, 2 = Strict.
+pub fn apply_sensitivity_preset(mut det: DetectionConfig, ix: u64) {
+    match ix {
+        0u64 => {
+            det.gate_thresh = 0.25
+            det.det_thresh = 0.55
+            det.panel_det_thresh = 0.44
+        }
+        2u64 => {
+            det.gate_thresh = 0.10
+            det.det_thresh = 0.35
+            det.panel_det_thresh = 0.26
+        }
+        _ => {
+            det.gate_thresh = 0.15
+            det.det_thresh = 0.45
+            det.panel_det_thresh = 0.34
+        }
+    }
+}
+
+pub fn sanitize_app_config(move config: AppConfig) -> AppConfig {
+    config.detection.gate_thresh = std.f32.clamp(config.detection.gate_thresh, 0.05, 0.90)
+    config.detection.det_thresh = std.f32.clamp(config.detection.det_thresh, 0.20, 0.90)
+    config.detection.panel_det_thresh = std.f32.clamp(config.detection.panel_det_thresh, 0.20, 0.90)
+    config.detection.shields.bubble_thresh = std.f32.clamp(config.detection.shields.bubble_thresh, 0.15, 0.90)
+    config.blur.radius = std.num.clamp(config.blur.radius, 6u32, 48u32)
+    config.blur.feather_px = std.num.clamp(config.blur.feather_px, 0u32, 36u32)
+    config.blur.padding_px = std.num.clamp(config.blur.padding_px, -12i32, 40i32)
+    config.blur.mosaic_block_size = std.num.clamp(config.blur.mosaic_block_size, 6u32, 40u32)
+    config.blur.dim_opacity = std.f32.clamp(config.blur.dim_opacity, 0.30, 0.98)
+    config.blur.jpeg_quality = std.num.clamp(config.blur.jpeg_quality, 60u32, 100u32)
+    config.system.ort_threads = std.num.clamp(config.system.ort_threads, 1u32, 12u32)
+    config.protection.scroll_guard_hold_ms = std.num.clamp(config.protection.scroll_guard_hold_ms, 50u32, 800u32)
+    config
+}
+
+pub fn AppConfig.to_blur_config(config: AppConfig, fast_live: bool) -> BlurConfig {
     BlurConfig {
-        gate_thresh: cfg.detection.gate_thresh,
-        det_thresh: cfg.detection.det_thresh,
-        panel_det_thresh: cfg.detection.panel_det_thresh,
-        bubble_thresh: cfg.detection.shields.bubble_thresh,
-        force_detect: cfg.detection.force_detect,
-        deep_panel_scan: cfg.detection.deep_panel_scan,
-        male_chest_veto: cfg.detection.male_chest_veto,
-        strict_seinen_fallback: cfg.detection.strict_seinen_fallback,
+        gate_thresh: config.detection.gate_thresh,
+        det_thresh: config.detection.det_thresh,
+        panel_det_thresh: config.detection.panel_det_thresh,
+        bubble_thresh: config.detection.shields.bubble_thresh,
+        force_detect: config.detection.force_detect,
+        deep_panel_scan: config.detection.deep_panel_scan,
+        male_chest_veto: config.detection.male_chest_veto,
+        strict_seinen_fallback: config.detection.strict_seinen_fallback,
         fast_live,
-        parts: cfg.detection.parts,
-        protect_bubbles: cfg.detection.shields.protect_bubbles,
-        protect_text: cfg.detection.shields.protect_text,
-        protect_faces: cfg.detection.shields.protect_faces,
-        style: cfg.blur.style,
-        blur_radius: cfg.blur.radius,
-        feather_px: cfg.blur.feather_px,
-        padding_px: cfg.blur.padding_px,
-        mosaic_block_size: cfg.blur.mosaic_block_size,
-        dim_opacity: cfg.blur.dim_opacity,
-        debug_boxes: cfg.blur.debug_boxes,
-        jpeg_quality: cfg.blur.jpeg_quality
+        parts: config.detection.parts,
+        protect_bubbles: config.detection.shields.protect_bubbles,
+        protect_text: config.detection.shields.protect_text,
+        protect_faces: config.detection.shields.protect_faces,
+        style: config.blur.style,
+        blur_radius: config.blur.radius,
+        feather_px: config.blur.feather_px,
+        padding_px: config.blur.padding_px,
+        mosaic_block_size: config.blur.mosaic_block_size,
+        dim_opacity: config.blur.dim_opacity,
+        debug_boxes: config.blur.debug_boxes,
+        jpeg_quality: config.blur.jpeg_quality
     }
 }
 
@@ -373,15 +412,14 @@ pub fn default_models_dir() -> str needs { std.sys.Env, std.sys.Fs } {
     mango_dir
 }
 
-pub fn resolve_active_models_dir(cfg: AppConfig) -> str needs { std.sys.Env, std.sys.Fs } {
-    if !cfg.system.models_dir.is_empty() {
-        return cfg.system.models_dir.clone()
+pub fn resolve_active_models_dir(config: AppConfig) -> str needs { std.sys.Env, std.sys.Fs } {
+    if !config.system.models_dir.is_empty() {
+        return config.system.models_dir.clone()
     }
     default_models_dir()
 }
 
-pub fn load_app_config() -> AppConfig needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let path = config_path()
+pub fn load_app_config_from(path: str) -> AppConfig needs { std.sys.Fs, std.sys.Stdio } {
     let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
     if !exists {
         return default_app_config()
@@ -402,18 +440,42 @@ pub fn load_app_config() -> AppConfig needs { std.sys.Env, std.sys.Fs, std.sys.S
             return default_app_config()
         }
     }
+    if decoded.schema_version < CONFIG_SCHEMA_VERSION {
+        if abs_f32(decoded.detection.gate_thresh - 0.35) < 0.005 {
+            decoded.detection.gate_thresh = 0.15
+        }
+        decoded.schema_version = CONFIG_SCHEMA_VERSION
+    }
     sanitize_app_config(move decoded)
 }
 
-pub fn save_app_config(cfg: AppConfig) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
-    let dir = config_dir()
-    std.sys.Fs.make_dir_all(dir)?
-    let path = std.path.join(dir, "config.json")
-    let tmp = std.path.join(dir, "config.json.tmp")
-    let clean = sanitize_app_config(cfg.clone())
+pub fn load_app_config() -> AppConfig needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    load_app_config_from(config_path())
+}
+
+pub fn save_app_config_to(path: str, config: AppConfig) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let clean = sanitize_app_config(config.clone())
     let raw = std.json.encode<AppConfig>(clean)
     let pretty = std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw.clone() }
     let payload = "${pretty}\n"
-    std.sys.write_text(tmp, payload)?
-    std.sys.Fs.rename(tmp, path)?
+    let tmp = "${path}.${std.perf.now_ns()}.tmp"
+    std.sys.write_text(tmp, payload) catch {
+        e => {
+            let _ = std.sys.Fs.remove(tmp) ?? ()
+            fail e
+        }
+    }
+    std.sys.Fs.rename(tmp, path) catch {
+        e => {
+            let _ = std.sys.Fs.remove(tmp) ?? ()
+            fail e
+        }
+    }
+}
+
+pub fn save_app_config(config: AppConfig) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = config_dir()
+    std.sys.Fs.make_dir_all(dir)?
+    let path = std.path.join(dir, "config.json")
+    save_app_config_to(path, config)?
 }

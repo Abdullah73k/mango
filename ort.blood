@@ -46,6 +46,7 @@ pub struct OrtModels {
     pub gate: u64
     pub gate_is_3class: bool
     pub booru: u64
+    pub booru_384: u64
     pub nevermore: u64
     pub balloon: u64
     pub manga109: u64
@@ -59,6 +60,7 @@ pub fn OrtModels.empty() -> OrtModels {
         gate: 0u64,
         gate_is_3class: true,
         booru: 0u64,
+        booru_384: 0u64,
         nevermore: 0u64,
         balloon: 0u64,
         manga109: 0u64,
@@ -129,6 +131,9 @@ pub fn resolve_model_paths(dir: str, prefer_fp16: bool) -> (ModelPaths, bool) ne
     }
     let (booru_p, f_booru) = first_existing(dir, booru_cands)
 
+    let booru384_cands: [str; 1] = ["booru_yolov11m_aa24_384x640_static_fp16.onnx"]
+    let (booru384_p, _) = first_existing(dir, booru384_cands)
+
     let nm_cands: [str; 2] = ["nevermore_v2_big_640_static_fp16.onnx", "nevermore_v2_big_640_fp16.onnx"]
     let (nm_p, _) = first_existing(dir, nm_cands)
 
@@ -150,6 +155,7 @@ pub fn resolve_model_paths(dir: str, prefer_fp16: bool) -> (ModelPaths, bool) ne
             gate: move gate_p,
             gate_is_3class,
             booru: move booru_p,
+            booru_384: move booru384_p,
             nevermore: move nm_p,
             balloon: move bal_p,
             manga109: move m109_p,
@@ -207,6 +213,7 @@ pub fn load_ort_models_ex(
     let m109 = open_model_file(paths.manga109, threads, eff_mode, cache_dir) catch {
         e => { OrtSys.close(booru); OrtSys.close(gate); fail e }
     }
+    let booru_384 = open_optional_model(paths.booru_384, threads, eff_mode, cache_dir)
     let nevermore = open_optional_model(paths.nevermore, threads, eff_mode, cache_dir)
     let balloon = open_optional_model(paths.balloon, threads, eff_mode, cache_dir)
     // Only load slow CPU ogkalu if fast ANE marco_balloon is absent
@@ -220,6 +227,7 @@ pub fn load_ort_models_ex(
         gate,
         gate_is_3class: paths.gate_is_3class,
         booru,
+        booru_384,
         nevermore,
         balloon,
         manga109: m109,
@@ -234,6 +242,7 @@ pub fn close_ort_models(m: OrtModels) needs { OrtSys } {
     if m.balloon != 0 { OrtSys.close(m.balloon) }
     if m.nevermore != 0 { OrtSys.close(m.nevermore) }
     if m.manga109 != 0 { OrtSys.close(m.manga109) }
+    if m.booru_384 != 0 { OrtSys.close(m.booru_384) }
     if m.booru != 0 { OrtSys.close(m.booru) }
     if m.gate != 0 { OrtSys.close(m.gate) }
 }
@@ -268,11 +277,14 @@ pub fn infer_gatekeeper(handle: u64, is_3class: bool, img: image.Image) -> GateS
 pub struct BooruOutput {
     pub explicit: Vec<DetBox>
     pub fallback: Vec<DetBox>
+    pub aux: BooruAuxCues
 }
 
-pub fn infer_booru_from_letterbox(
+pub fn infer_booru_from_letterbox_wh(
     handle: u64,
     lb: LetterboxTensor,
+    in_w: i64,
+    in_h: i64,
     img_w: f32,
     img_h: f32,
     conf_thresh: f32,
@@ -290,7 +302,7 @@ pub fn infer_booru_from_letterbox(
         handle,
         lb.data.view_of(),
         in_len,
-        1, 3, 640, 640,
+        1, 3, in_h, in_w,
         mut out.view_of_mut(),
         out_cap,
         mut out_len,
@@ -314,12 +326,45 @@ pub fn infer_booru_from_letterbox(
         conf_thresh,
         parts
     )
+    let aux = parse_booru_aux_cues(
+        slice,
+        d1.to_u64(),
+        d2.to_u64(),
+        lb.scale,
+        lb.dx,
+        lb.dy,
+        img_w,
+        img_h,
+        parts
+    )
     let fallback: Vec<DetBox> = if want_seinen_fallback && explicit.len() == 0 {
         parse_booru_seinen_fallback(slice, d1.to_u64(), d2.to_u64(), lb.scale, lb.dx, lb.dy, img_w, img_h)
     } else {
         []
     }
-    BooruOutput { explicit: move explicit, fallback: move fallback }
+    BooruOutput { explicit: move explicit, fallback: move fallback, aux: move aux }
+}
+
+pub fn infer_booru_from_letterbox(
+    handle: u64,
+    lb: LetterboxTensor,
+    img_w: f32,
+    img_h: f32,
+    conf_thresh: f32,
+    parts: DetectionParts,
+    want_seinen_fallback: bool
+) -> BooruOutput needs { OrtSys } fails { PipelineError } {
+    infer_booru_from_letterbox_wh(handle, lb, 640, 640, img_w, img_h, conf_thresh, parts, want_seinen_fallback)?
+}
+
+pub fn infer_booru_384(
+    handle: u64,
+    img: image.Image,
+    conf_thresh: f32,
+    parts: DetectionParts
+) -> BooruOutput needs { OrtSys } fails { PipelineError } {
+    let lb = prep_yolo_letterbox_wh(img, 640, 384)
+    infer_booru_from_letterbox_wh(handle, lb, 640, 384, img.w.to_f32(), img.h.to_f32(), conf_thresh, parts, false)?
 }
 
 pub fn infer_booru_filtered(

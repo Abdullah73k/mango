@@ -45,6 +45,12 @@ static int32_t             g_cfg_inited = 0;
 static MangoIgnoredList    g_ignored;
 static char                g_active_app_name[MANGO_APP_STR_CAP];
 static char                g_active_bundle_id[MANGO_APP_STR_CAP];
+static char                g_last_ext_app_name[MANGO_APP_STR_CAP];
+static char                g_last_ext_bundle_id[MANGO_APP_STR_CAP];
+
+static pthread_mutex_t     g_err_mu        = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int32_t     g_last_err_code = 0;
+static char                g_last_err_msg[256];
 
 static MangoModels         g_models;
 static MangoInferWorkspace g_offline_ws;
@@ -206,28 +212,32 @@ void mango_engine_configure(
     int32_t scroll_tracking,
     int32_t scroll_guard,
     int32_t strict_seinen,
-    int32_t cadence_ms
+    int32_t cadence_ms,
+    float   panel_det_thresh,
+    int32_t scroll_guard_hold_ms
 ) {
     MangoConfig next;
-    next.enabled         = enabled;
-    next.paused          = paused;
-    next.display_mode    = display_mode;
-    next.style_mode      = style_mode;
-    next.blur_radius     = blur_radius;
-    next.feather_px      = feather_px;
-    next.padding_px      = padding_px;
-    next.mosaic_block    = mosaic_block;
-    next.dim_opacity     = dim_opacity;
-    next.debug_boxes     = debug_boxes;
-    next.gate_thresh     = gate_thresh;
-    next.det_thresh      = det_thresh;
-    next.parts_mask      = parts_mask;
-    next.shields_mask    = shields_mask;
-    next.male_chest_veto = male_chest_veto;
-    next.scroll_tracking = scroll_tracking;
-    next.scroll_guard    = scroll_guard;
-    next.strict_seinen   = strict_seinen;
-    next.cadence_ms      = cadence_ms;
+    next.enabled              = enabled;
+    next.paused               = paused;
+    next.display_mode         = display_mode;
+    next.style_mode           = style_mode;
+    next.blur_radius          = blur_radius;
+    next.feather_px           = feather_px;
+    next.padding_px           = padding_px;
+    next.mosaic_block         = mosaic_block;
+    next.dim_opacity          = dim_opacity;
+    next.debug_boxes          = debug_boxes;
+    next.gate_thresh          = gate_thresh;
+    next.det_thresh           = det_thresh;
+    next.parts_mask           = parts_mask;
+    next.shields_mask         = shields_mask;
+    next.male_chest_veto      = male_chest_veto;
+    next.scroll_tracking      = scroll_tracking;
+    next.scroll_guard         = scroll_guard;
+    next.strict_seinen        = strict_seinen;
+    next.cadence_ms           = cadence_ms;
+    next.panel_det_thresh     = panel_det_thresh;
+    next.scroll_guard_hold_ms = scroll_guard_hold_ms;
     mango_sanitize_config(&next);
 
     pthread_mutex_lock(&g_cfg_mu);
@@ -286,6 +296,33 @@ uint64_t mango_engine_active_app(
     uint64_t n_bid  = bundle_buf ? mango_copy_cstr(g_active_bundle_id, bundle_buf, bundle_cap) : 0uLL;
     pthread_mutex_unlock(&g_app_mu);
     return bundle_buf ? n_bid : n_name;
+}
+
+uint64_t mango_engine_last_external_app(
+    char    *name_buf,
+    uint64_t name_cap,
+    char    *bundle_buf,
+    uint64_t bundle_cap
+) {
+    pthread_mutex_lock(&g_app_mu);
+    uint64_t n_name = name_buf   ? mango_copy_cstr(g_last_ext_app_name,  name_buf,   name_cap)   : 0uLL;
+    uint64_t n_bid  = bundle_buf ? mango_copy_cstr(g_last_ext_bundle_id, bundle_buf, bundle_cap) : 0uLL;
+    pthread_mutex_unlock(&g_app_mu);
+    return bundle_buf ? n_bid : n_name;
+}
+
+uint64_t mango_engine_last_error(
+    int32_t *out_code,
+    char    *buf,
+    uint64_t cap
+) {
+    int32_t code = atomic_load_explicit(&g_last_err_code, memory_order_acquire);
+    if (out_code) *out_code = code;
+    if (!buf || cap == 0u) return 0uLL;
+    pthread_mutex_lock(&g_err_mu);
+    uint64_t n = mango_copy_cstr(g_last_err_msg, buf, cap);
+    pthread_mutex_unlock(&g_err_mu);
+    return n;
 }
 
 int32_t mango_engine_analyze_frame(
