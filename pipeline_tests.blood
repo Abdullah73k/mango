@@ -88,7 +88,7 @@ test "AppConfig JSON roundtrip, defaults, and sanitize bounds" {
     assert cfg.protection.scroll_tracking
     assert cfg.detection.male_chest_veto
     assert cfg.appearance.accent == .Cobalt
-    cfg.detection.gate_thresh = 0.01
+    cfg.detection.gate_thresh = -0.10
     cfg.detection.det_thresh = 0.99
     cfg.detection.panel_det_thresh = 0.05
     cfg.detection.shields.bubble_thresh = 0.01
@@ -103,7 +103,7 @@ test "AppConfig JSON roundtrip, defaults, and sanitize bounds" {
     cfg.appearance.accent = .Violet
     cfg.blur.style = .FrostedSteam
     let clean = sanitize_app_config(move cfg)
-    assert clean.detection.gate_thresh == 0.05
+    assert clean.detection.gate_thresh == 0.0
     assert clean.detection.det_thresh == 0.90
     assert clean.detection.panel_det_thresh == 0.20
     assert clean.detection.shields.bubble_thresh == 0.15
@@ -138,19 +138,19 @@ test "sensitivity presets map cleanly between Light, Balanced, and Strict" {
     assert sensitivity_preset_index(det) == 1u64
 
     apply_sensitivity_preset(mut det, 0u64)
-    assert det.gate_thresh == 0.25
+    assert det.gate_thresh == 0.15
     assert det.det_thresh == 0.55
     assert det.panel_det_thresh == 0.44
     assert sensitivity_preset_index(det) == 0u64
 
     apply_sensitivity_preset(mut det, 1u64)
-    assert det.gate_thresh == 0.15
+    assert det.gate_thresh == 0.0
     assert det.det_thresh == 0.45
     assert det.panel_det_thresh == 0.34
     assert sensitivity_preset_index(det) == 1u64
 
     apply_sensitivity_preset(mut det, 2u64)
-    assert det.gate_thresh == 0.10
+    assert det.gate_thresh == 0.0
     assert det.det_thresh == 0.35
     assert det.panel_det_thresh == 0.26
     assert sensitivity_preset_index(det) == 2u64

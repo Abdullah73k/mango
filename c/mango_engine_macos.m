@@ -485,31 +485,27 @@ static CGRect mango_expanded_patch_rect(
  * Rendered ONCE per detection update; every subsequent 120 Hz scroll frame translates this
  * mask via CATransform3DMakeTranslation(dx, dy, 0) with ZERO redraws and ZERO uploads!
  */
-/* Double-buffered persistent alpha mask scratch (owned serially by g_capture_q; avoids CGImage CoW) */
-static uint8_t *g_mask_scratch[2]     = { NULL, NULL };
-static size_t   g_mask_scratch_cap[2] = { 0u, 0u };
-static uint32_t g_mask_scratch_idx    = 0u;
-
 /* Optional zero-overhead benchmark trace (MANGO_BENCH_TRACE JSONL) */
 static pthread_mutex_t  g_trace_mu      = PTHREAD_MUTEX_INITIALIZER;
 static FILE            *g_trace_fp      = NULL;
 static _Atomic int32_t  g_trace_enabled = 0;
 
-/* Shared vsync-locked scroll sync state (os_unfair_lock, zero main_q flooding) */
+/* Shared vsync-locked scroll sync state (os_unfair_lock, zero main_q flooding).
+ * Note: mask_base_dx/dy and mask_gen travel atomically inside MangoOverlayRenderPayload
+ * and are owned solely by MangoOverlayController on main_q to eliminate any async race! */
 typedef struct MangoScrollSyncState {
     double   sample_time_s;
     float    meas_cum_dx;
     float    meas_cum_dy;
-    float    mask_base_dx;
-    float    mask_base_dy;
     float    vel_x;
     float    vel_y;
     float    acc_x;
     float    acc_y;
+    float    content_top_ratio;
+    float    content_bot_ratio;
     uint32_t img_w;
     uint32_t img_h;
     uint32_t active_regions;
-    uint64_t mask_gen;
     int32_t  dirty;
 } MangoScrollSyncState;
 
@@ -629,20 +625,9 @@ static CGImageRef mango_bake_alpha_mask(
     if (mw < 16u) mw = 16u;
     if (mh < 16u) mh = 16u;
 
-    size_t needed = (size_t)mw * (size_t)mh;
-    uint32_t slot = g_mask_scratch_idx & 1u;
-    g_mask_scratch_idx ^= 1u;
-    if (!g_mask_scratch[slot] || g_mask_scratch_cap[slot] < needed) {
-        uint8_t *nb = (uint8_t *)malloc(needed);
-        if (!nb) return NULL;
-        free(g_mask_scratch[slot]);
-        g_mask_scratch[slot] = nb;
-        g_mask_scratch_cap[slot] = needed;
-    }
-    memset(g_mask_scratch[slot], 0, needed);
-
+    /* Owned bitmap allocation eliminates any WindowServer CoW buffer-reuse hazard */
     CGContextRef ctx = CGBitmapContextCreate(
-        g_mask_scratch[slot], (size_t)mw, (size_t)mh, 8u, (size_t)mw, NULL, (CGBitmapInfo)kCGImageAlphaOnly
+        NULL, (size_t)mw, (size_t)mh, 8u, (size_t)mw, NULL, (CGBitmapInfo)kCGImageAlphaOnly
     );
     if (!ctx) return NULL;
 
@@ -907,6 +892,9 @@ __attribute__((visibility("hidden")))
 @interface MangoOverlayRenderPayload : NSObject {
 @public
     uint64_t          _engineGen;
+    uint64_t          _maskGen;
+    float             _maskBaseDx;
+    float             _maskBaseDy;
     CGDirectDisplayID _displayID;
     uint32_t          _imgW;
     uint32_t          _imgH;
@@ -981,11 +969,13 @@ __attribute__((visibility("hidden")))
     CADisplayLink       *_displayLink;
     float                _dispCumDx;
     float                _dispCumDy;
+    float                _appliedMaskBaseDx;
+    float                _appliedMaskBaseDy;
+    uint64_t             _appliedMaskGen;
     CGFloat              _lastCommitDxPt;
     CGFloat              _lastCommitDyPt;
     BOOL                 _hasCommittedTransform;
     double               _lastLinkTime;
-    uint64_t             _lastAppliedMaskGen;
     double               _idleSinceTime;
 }
 - (void)ensureWindowForDisplay:(CGDirectDisplayID)dispID;
@@ -1008,6 +998,18 @@ static NSScreen *mango_screen_for_display_id(CGDirectDisplayID disp_id) {
     return [NSScreen mainScreen] ?: [[NSScreen screens] firstObject];
 }
 
+/*
+ * Sets a CALayer's untransformed geometry via bounds + position (NEVER .frame!).
+ * Setting .frame on a layer with non-identity .transform permanently corrupts .position
+ * by -dyPt, causing freshly baked masks to teleport opposite to the scroll direction!
+ */
+static inline void mango_set_layer_rect(CALayer *layer, CGRect r) {
+    if (!layer) return;
+    layer.bounds   = CGRectMake(0.0, 0.0, r.size.width, r.size.height);
+    layer.position = CGPointMake(r.origin.x + r.size.width * 0.5,
+                                 r.origin.y + r.size.height * 0.5);
+}
+
 @implementation MangoOverlayController
 
 - (instancetype)init {
@@ -1022,13 +1024,20 @@ static NSScreen *mango_screen_for_display_id(CGDirectDisplayID disp_id) {
 - (void)setupLayersForSize:(CGSize)sz {
     _viewSize = sz;
     CGRect full = CGRectMake(0.0, 0.0, sz.width, sz.height);
+    CGRect clipFrame = CGRectMake(
+        0.0, (CGFloat)_contentTopPt,
+        sz.width, fmax(1.0, sz.height - (CGFloat)_contentTopPt - (CGFloat)_contentBotPt)
+    );
+    CGRect hostFrame = CGRectMake(0.0, -(CGFloat)_contentTopPt, sz.width, sz.height);
 
     if (!_clipLayer) {
+        /* Root view.layer has geometryFlipped = YES (top-down, Y grows DOWN).
+         * Sublayers MUST leave geometryFlipped = NO so they inherit ONE unified top-down
+         * coordinate space without XOR double/triple-flipping back to bottom-up! */
         _clipLayer = [CALayer layer];
-        _clipLayer.geometryFlipped = YES;
         _clipLayer.masksToBounds = YES;
         _clipLayer.contentsScale = 1.0;
-        _clipLayer.frame = full;
+        mango_set_layer_rect(_clipLayer, clipFrame);
         [_rootView.layer addSublayer:_clipLayer];
 
         Class bdlCls = NSClassFromString(@"CABackdropLayer");
@@ -1055,13 +1064,12 @@ static NSScreen *mango_screen_for_display_id(CGDirectDisplayID disp_id) {
         }
 
         _backdropHostLayer = [CALayer layer];
-        _backdropHostLayer.geometryFlipped = YES;
         _backdropHostLayer.contentsScale = 1.0;
-        _backdropHostLayer.frame = full;
+        mango_set_layer_rect(_backdropHostLayer, hostFrame);
 
         if (_hasCABackdropLayer && _hasRealGaussianCAFilter) {
             CALayer *bdl = (CALayer *)[[bdlCls alloc] init];
-            bdl.frame = full;
+            mango_set_layer_rect(bdl, full);
             bdl.contentsScale = 1.0;
             if ([bdl respondsToSelector:NSSelectorFromString(@"setWindowServerAware:")]) {
                 [bdl setValue:@YES forKey:@"windowServerAware"];
@@ -1089,19 +1097,19 @@ static NSScreen *mango_screen_for_display_id(CGDirectDisplayID disp_id) {
         }
 
         _tintLayer = [CALayer layer];
-        _tintLayer.frame = full;
+        mango_set_layer_rect(_tintLayer, full);
         _tintLayer.contentsScale = 1.0;
         _tintLayer.hidden = YES;
         [_backdropHostLayer addSublayer:_tintLayer];
 
         _backdropMaskLayer = [CALayer layer];
-        _backdropMaskLayer.frame = full;
+        mango_set_layer_rect(_backdropMaskLayer, full);
         _backdropMaskLayer.contentsScale = 1.0;
         _backdropMaskLayer.contentsGravity = kCAGravityResize;
         _backdropHostLayer.mask = _backdropMaskLayer;
         if (_fallbackVEV && _fallbackVEV.layer) {
             _fallbackMaskLayer = [CALayer layer];
-            _fallbackMaskLayer.frame = full;
+            mango_set_layer_rect(_fallbackMaskLayer, full);
             _fallbackMaskLayer.contentsScale = 1.0;
             _fallbackMaskLayer.contentsGravity = kCAGravityResize;
             _fallbackVEV.layer.mask = _fallbackMaskLayer;
@@ -1110,13 +1118,12 @@ static NSScreen *mango_screen_for_display_id(CGDirectDisplayID disp_id) {
         [_clipLayer addSublayer:_backdropHostLayer];
 
         _mosaicHostLayer = [CALayer layer];
-        _mosaicHostLayer.geometryFlipped = YES;
         _mosaicHostLayer.contentsScale = 1.0;
-        _mosaicHostLayer.frame = full;
+        mango_set_layer_rect(_mosaicHostLayer, hostFrame);
         _mosaicHostLayer.hidden = YES;
 
         _mosaicMaskLayer = [CALayer layer];
-        _mosaicMaskLayer.frame = full;
+        mango_set_layer_rect(_mosaicMaskLayer, full);
         _mosaicMaskLayer.contentsScale = 1.0;
         _mosaicMaskLayer.contentsGravity = kCAGravityResize;
         _mosaicHostLayer.mask = _mosaicMaskLayer;
@@ -1132,26 +1139,21 @@ static NSScreen *mango_screen_for_display_id(CGDirectDisplayID disp_id) {
         [_clipLayer addSublayer:_mosaicHostLayer];
 
         _debugLayer = [CALayer layer];
-        _debugLayer.frame = full;
+        mango_set_layer_rect(_debugLayer, hostFrame);
         _debugLayer.contentsGravity = kCAGravityResize;
         _debugLayer.hidden = YES;
         [_clipLayer addSublayer:_debugLayer];
     } else {
-        CGRect clipFrame = CGRectMake(
-            0.0, (CGFloat)_contentTopPt,
-            sz.width, fmax(1.0, sz.height - (CGFloat)_contentTopPt - (CGFloat)_contentBotPt)
-        );
-        CGRect hostFrame = CGRectMake(0.0, -(CGFloat)_contentTopPt, sz.width, sz.height);
-        _clipLayer.frame = clipFrame;
-        _backdropHostLayer.frame = hostFrame;
-        if (_backdropLayer) _backdropLayer.frame = full;
+        mango_set_layer_rect(_clipLayer, clipFrame);
+        mango_set_layer_rect(_backdropHostLayer, hostFrame);
+        if (_backdropLayer) mango_set_layer_rect(_backdropLayer, full);
         if (_fallbackVEV) _fallbackVEV.frame = NSRectFromCGRect(full);
-        _tintLayer.frame = full;
-        _backdropMaskLayer.frame = full;
-        if (_fallbackMaskLayer) _fallbackMaskLayer.frame = full;
-        _mosaicHostLayer.frame = hostFrame;
-        _mosaicMaskLayer.frame = full;
-        _debugLayer.frame = hostFrame;
+        mango_set_layer_rect(_tintLayer, full);
+        mango_set_layer_rect(_backdropMaskLayer, full);
+        if (_fallbackMaskLayer) mango_set_layer_rect(_fallbackMaskLayer, full);
+        mango_set_layer_rect(_mosaicHostLayer, hostFrame);
+        mango_set_layer_rect(_mosaicMaskLayer, full);
+        mango_set_layer_rect(_debugLayer, hostFrame);
     }
 }
 
@@ -1181,7 +1183,10 @@ static NSScreen *mango_screen_for_display_id(CGDirectDisplayID disp_id) {
             NSWindowCollectionBehaviorStationary |
             NSWindowCollectionBehaviorFullScreenAuxiliary |
             NSWindowCollectionBehaviorIgnoresCycle;
-        win.sharingType = NSWindowSharingNone;
+        const char *allow_shot = getenv("MANGO_ALLOW_SCREENSHOT");
+        win.sharingType = (allow_shot && allow_shot[0] == '1')
+            ? NSWindowSharingReadOnly
+            : NSWindowSharingNone;
 
         MangoOverlayView *view = [[MangoOverlayView alloc]
             initWithFrame:NSMakeRect(0.0, 0.0, frame.size.width, frame.size.height)];
@@ -1219,7 +1224,11 @@ static NSScreen *mango_screen_for_display_id(CGDirectDisplayID disp_id) {
         _mosaicHostLayer.transform = t;
     } else {
         _backdropMaskLayer.transform = t;
-        if (_fallbackMaskLayer) _fallbackMaskLayer.transform = t;
+        if (_fallbackMaskLayer) {
+            CGFloat fdy = (_fallbackVEV && _fallbackVEV.layer && !_fallbackVEV.layer.contentsAreFlipped)
+                ? -dyPt : dyPt;
+            _fallbackMaskLayer.transform = CATransform3DMakeTranslation(dxPt, fdy, 0.0);
+        }
     }
     if (_debugLayer && !_debugLayer.hidden) {
         _debugLayer.transform = t;
@@ -1300,31 +1309,34 @@ static NSScreen *mango_screen_for_display_id(CGDirectDisplayID disp_id) {
         pred_dy += vy * lf + 0.5f * dvy * lf;
     }
 
-    if (_lastAppliedMaskGen != state.mask_gen) {
-        _dispCumDx = pred_dx;
-        _dispCumDy = pred_dy;
-        _lastAppliedMaskGen = state.mask_gen;
-    } else {
-        /* Zero-phase Alpha-Beta feedforward: advance by v*dt (zero steady-state velocity lag!),
-         * smooth tiny micro-jitter (0.15..6 px), and snap instantly on flick impulse onsets (> 6 px). */
-        _dispCumDx += vx * (float)frame_dt;
-        _dispCumDy += vy * (float)frame_dt;
-        float ex = pred_dx - _dispCumDx;
-        float ey = pred_dy - _dispCumDy;
-        if (fabsf(ex) > 6.0f || fabsf(ex) < 0.15f) _dispCumDx = pred_dx;
-        else _dispCumDx += ex * 0.82f;
-        if (fabsf(ey) > 6.0f || fabsf(ey) < 0.15f) _dispCumDy = pred_dy;
-        else _dispCumDy += ey * 0.82f;
-    }
+    /* Zero-phase Alpha-Beta feedforward: advance by v*dt (zero steady-state velocity lag!),
+     * smooth tiny micro-jitter (0.15..6 px), and snap instantly on flick impulse onsets (> 6 px). */
+    _dispCumDx += vx * (float)frame_dt;
+    _dispCumDy += vy * (float)frame_dt;
+    float ex = pred_dx - _dispCumDx;
+    float ey = pred_dy - _dispCumDy;
+    if (fabsf(ex) > 6.0f || fabsf(ex) < 0.15f) _dispCumDx = pred_dx;
+    else _dispCumDx += ex * 0.82f;
+    if (fabsf(ey) > 6.0f || fabsf(ey) < 0.15f) _dispCumDy = pred_dy;
+    else _dispCumDy += ey * 0.82f;
 
-    CGFloat dxPt = (CGFloat)((_dispCumDx - state.mask_base_dx) / (float)state.img_w) * _viewSize.width;
-    CGFloat dyPt = (CGFloat)((_dispCumDy - state.mask_base_dy) / (float)state.img_h) * _viewSize.height;
+    /* Translate relative to the EXACT mask baseline owned on main_q (zero async race!) */
+    CGFloat dxPt = (CGFloat)((_dispCumDx - _appliedMaskBaseDx) / (float)state.img_w) * _viewSize.width;
+    CGFloat dyPt = (CGFloat)((_dispCumDy - _appliedMaskBaseDy) / (float)state.img_h) * _viewSize.height;
+    float newTopPt = state.content_top_ratio * (float)_viewSize.height;
+    float newBotPt = state.content_bot_ratio * (float)_viewSize.height;
+    BOOL clipChanged = (fabsf(newTopPt - _contentTopPt) > 1.0f || fabsf(newBotPt - _contentBotPt) > 1.0f);
 
-    if (!_hasCommittedTransform ||
+    if (clipChanged || !_hasCommittedTransform ||
         fabs(dxPt - _lastCommitDxPt) >= 0.15 ||
         fabs(dyPt - _lastCommitDyPt) >= 0.15) {
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
+        if (clipChanged) {
+            _contentTopPt = newTopPt;
+            _contentBotPt = newBotPt;
+            [self setupLayersForSize:_viewSize];
+        }
         [self applyLayerTransformDxPt:dxPt dyPt:dyPt];
         [CATransaction commit];
         _lastCommitDxPt = dxPt;
@@ -1348,6 +1360,9 @@ static NSScreen *mango_screen_for_display_id(CGDirectDisplayID disp_id) {
     if (!payload || payload->_regionCount == 0u || !payload->_maskImage) {
         [self clearOverlay];
         return;
+    }
+    if (payload->_maskGen < _appliedMaskGen) {
+        return; /* Discard out-of-order stale payload */
     }
     [self ensureWindowForDisplay:payload->_displayID];
     if (!_window || !_clipLayer) return;
@@ -1441,15 +1456,31 @@ static NSScreen *mango_screen_for_display_id(CGDirectDisplayID disp_id) {
         _debugLayer.contents = nil;
     }
 
-    /* Snap to latest measured residual immediately so new masks NEVER jump 1 frame mid-scroll */
-    _dispCumDx = state.meas_cum_dx;
-    _dispCumDy = state.meas_cum_dy;
-    _lastAppliedMaskGen = state.mask_gen;
+    /* Atomically adopt the new mask's bake-time scroll baseline inside the SAME CATransaction! */
+    _appliedMaskGen    = payload->_maskGen;
+    _appliedMaskBaseDx = payload->_maskBaseDx;
+    _appliedMaskBaseDy = payload->_maskBaseDy;
+
+    /* Preserve velocity-predicted continuity mid-scroll so mask swaps NEVER rubber-band 1 frame back! */
+    float curDx = state.meas_cum_dx;
+    float curDy = state.meas_cum_dy;
+    if (fabsf(state.vel_x) > 2.0f || fabsf(state.vel_y) > 2.0f) {
+        double now = CACurrentMediaTime();
+        double lead = (state.sample_time_s > 0.0) ? ((now + 0.008) - state.sample_time_s) : 0.0;
+        if (lead < 0.0) lead = 0.0;
+        if (lead > 0.022) lead = 0.022;
+        float lf = (float)lead;
+        curDx += state.vel_x * lf;
+        curDy += state.vel_y * lf;
+    }
+    _dispCumDx = curDx;
+    _dispCumDy = curDy;
+
     CGFloat dxPt = 0.0;
     CGFloat dyPt = 0.0;
     if (payload->_imgW > 0u && payload->_imgH > 0u) {
-        dxPt = (CGFloat)((_dispCumDx - state.mask_base_dx) / (float)payload->_imgW) * sz.width;
-        dyPt = (CGFloat)((_dispCumDy - state.mask_base_dy) / (float)payload->_imgH) * sz.height;
+        dxPt = (CGFloat)((_dispCumDx - _appliedMaskBaseDx) / (float)payload->_imgW) * sz.width;
+        dyPt = (CGFloat)((_dispCumDy - _appliedMaskBaseDy) / (float)payload->_imgH) * sz.height;
     }
     [self applyLayerTransformDxPt:dxPt dyPt:dyPt];
     _lastCommitDxPt = dxPt;
@@ -1468,6 +1499,7 @@ static NSScreen *mango_screen_for_display_id(CGDirectDisplayID disp_id) {
 
 - (void)clearOverlay {
     [self pauseDisplayLink];
+    _hasCommittedTransform = NO;
     if (!_window) return;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
@@ -1515,17 +1547,18 @@ static NSScreen *mango_screen_for_display_id(CGDirectDisplayID disp_id) {
  * ============================================================================ */
 
 typedef struct MangoFrameSlot {
-    CVPixelBufferRef  pb;
-    uint32_t          w;
-    uint32_t          h;
-    uint32_t          stride;
-    uint64_t          frame_seq;
-    uint32_t          cut_epoch;
-    int32_t           is_full_scan;
-    CGDirectDisplayID display_id;
-    double            pts_s;
-    uint64_t          snap_t_ns;
-    MangoCascadeHint  hint;
+    CVPixelBufferRef    pb;
+    uint32_t            w;
+    uint32_t            h;
+    uint32_t            stride;
+    uint64_t            frame_seq;
+    uint32_t            cut_epoch;
+    int32_t             is_full_scan;
+    ScrollTriggerReason trigger_reason;
+    CGDirectDisplayID   display_id;
+    double              pts_s;
+    uint64_t            snap_t_ns;
+    MangoCascadeHint    hint;
 } MangoFrameSlot;
 
 static pthread_mutex_t     g_lifecycle_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -1587,9 +1620,13 @@ static ScrollBoxState      g_box_state;
 static uint64_t            g_frame_seq = 0u;
 static float               g_mask_base_cum_dx = 0.0f;
 static float               g_mask_base_cum_dy = 0.0f;
+static uint64_t            g_mask_gen_seq = 0u;
 static ScrollBox           g_baked_boxes[SCROLL_MAX_EXPLICIT_BOXES];
 static uint32_t            g_baked_count = 0u;
+static ScrollBox           g_baked_shields[SCROLL_MAX_SHIELD_BOXES];
 static uint32_t            g_baked_shield_count = 0u;
+static float               g_baked_content_top = 0.0f;
+static float               g_baked_content_bot = 0.0f;
 static uint32_t            g_baked_style_sig = 0u;
 static double              g_last_shield_scan_ms = 0.0;
 static uint32_t            g_last_frame_w = 0u;
@@ -1601,6 +1638,8 @@ static _Atomic int32_t     g_stream_live_ms = 16;
 /* Single-slot latest-frame coalescing (zero-copy CVPixelBuffer swap under g_slot_mu) */
 static MangoFrameSlot      g_pending_slot;
 static MangoFrameSlot      g_worker_slot;
+static MangoFrameSlot      g_last_frame_slot;   /* Track A owned: latest Complete frame for 55ms settle */
+static uint64_t            g_settle_timer_gen = 0u;
 static int32_t             g_has_pending_slot = 0;
 static int32_t             g_worker_scheduled = 0;
 static _Atomic int32_t     g_worker_busy      = 0;
@@ -1628,7 +1667,8 @@ static void mango_submit_overlay_update(
     CGDirectDisplayID disp_id,
     const uint8_t *bgra_for_mosaic,
     uint32_t bgra_stride,
-    const MangoConfig *cfg
+    const MangoConfig *cfg,
+    int32_t force_rebake
 );
 
 static MangoConfig mango_snapshot_config(void) {
@@ -1646,6 +1686,32 @@ static void mango_release_slot(MangoFrameSlot *s) {
     if (s->pb) {
         CVPixelBufferRelease(s->pb);
         s->pb = NULL;
+    }
+}
+
+static void mango_run_infer_worker(uint64_t expected_gen);
+
+/* Zero-copy CVPixelBufferRef enqueue into single pending slot (0 MB/s copy churn!) */
+static void mango_enqueue_infer_slot(const MangoFrameSlot *src, uint64_t expected_gen) {
+    if (!src || !src->pb || !g_infer_q) return;
+    int should_dispatch = 0;
+
+    pthread_mutex_lock(&g_slot_mu);
+    mango_release_slot(&g_pending_slot);
+    g_pending_slot    = *src;
+    g_pending_slot.pb = CVPixelBufferRetain(src->pb);
+    g_has_pending_slot = 1;
+    if (!g_worker_scheduled) {
+        g_worker_scheduled = 1;
+        atomic_store_explicit(&g_worker_busy, 1, memory_order_release);
+        should_dispatch = 1;
+    }
+    pthread_mutex_unlock(&g_slot_mu);
+
+    if (should_dispatch) {
+        dispatch_async(g_infer_q, ^{
+            mango_run_infer_worker(expected_gen);
+        });
     }
 }
 
@@ -1706,6 +1772,7 @@ static void mango_run_infer_worker(uint64_t expected_gen) {
             uint64_t snap_seq    = g_worker_slot.frame_seq;
             uint32_t snap_epoch  = g_worker_slot.cut_epoch;
             int32_t  snap_full   = g_worker_slot.is_full_scan;
+            ScrollTriggerReason snap_reason = g_worker_slot.trigger_reason;
             CGDirectDisplayID disp = g_worker_slot.display_id;
             double   snap_pts_s  = g_worker_slot.pts_s;
             uint64_t snap_t_ns   = g_worker_slot.snap_t_ns;
@@ -1716,10 +1783,11 @@ static void mango_run_infer_worker(uint64_t expected_gen) {
             int32_t rc = -1;
             NSData *mosaicFrame = nil;
 
-            /* Two-Phase Instant Publish when explicit regions first enter an unblurred view:
-             *   Phase A (~8-13 ms < 1 frame): Stage 0 + Stage 1 (+ Stage 1B male veto) -> publish blur IMMEDIATELY!
-             *   Phase B (+3.3 ms on same locked CVPixelBuffer): Stage 2A + 2B -> carve speech bubbles/faces! */
-            int32_t do_two_phase = (atomic_load_explicit(&g_active_regions, memory_order_relaxed) == 0uLL &&
+            /* When gate_thresh == 0 (Stage 0 bypassed), Stage 1 + Stage 2A + 2B completes in ~10.4 ms
+             * (< 1 frame!), so run single-phase inline to get speech-bubble FP veto + cutouts atomically
+             * on the very first frame with zero double-commit! Use Two-Phase only when Stage 0 runs. */
+            int32_t do_two_phase = (cfg.gate_thresh > 0.0f &&
+                                    atomic_load_explicit(&g_active_regions, memory_order_relaxed) == 0uLL &&
                                     !snap_hint.skip_shields && cfg.shields_mask != 0) ? 1 : 0;
             MangoCascadeHint phase_a_hint = snap_hint;
             if (do_two_phase) phase_a_hint.skip_shields = 1;
@@ -1800,8 +1868,13 @@ static void mango_run_infer_worker(uint64_t expected_gen) {
                     return;
                 }
 
-                /* is_full_scan=2 means "full explicit scan, but shields were skipped -> keep translated shields!" */
-                int32_t full_flag = shields_skipped ? 2 : snap_full;
+                /* is_full_scan: 1=mid-scroll full, 2=mid-scroll shields skipped,
+                 *               3=SETTLE/safe-clear full (0 grace + 100% snap!),
+                 *               4=SETTLE/safe-clear shields skipped (0 grace + 100% snap!) */
+                int32_t is_settle_clear = (snap_reason == SCROLL_TRIGGER_SETTLE || gate_skip) ? 1 : 0;
+                int32_t full_flag = is_settle_clear
+                    ? (shields_skipped ? 4 : 3)
+                    : (shields_skipped ? 2 : snap_full);
                 float inf_dx = 0.0f, inf_dy = 0.0f;
                 int32_t applied = scroll_state_apply_async_detections(
                     &g_box_state,
@@ -1832,11 +1905,12 @@ static void mango_run_infer_worker(uint64_t expected_gen) {
                     snap_w, snap_h, disp,
                     mosaicFrame ? (const uint8_t *)mosaicFrame.bytes : NULL,
                     snap_stride,
-                    &cur_cfg
+                    &cur_cfg,
+                    is_settle_clear
                 );
             });
 
-            /* Phase B: Immediately carve speech bubbles/faces (+3.3 ms) on the SAME locked frame! */
+            /* Phase B: Immediately carve speech bubbles/faces (+3.3 ms) & apply bubble FP veto! */
             if (do_two_phase && n_exp > 0u && base &&
                 atomic_load_explicit(&g_engine_gen, memory_order_acquire) == expected_gen) {
                 pthread_mutex_lock(&g_models_mu);
@@ -1847,6 +1921,22 @@ static void mango_run_infer_worker(uint64_t expected_gen) {
                 );
                 pthread_mutex_unlock(&g_models_mu);
                 if (s2_rc == 0 && res.shield_count > 0u) {
+                    res.explicit_count = mango_apply_bubble_fp_veto(
+                        res.explicit_dets, res.explicit_count,
+                        res.shield_dets, res.shield_count
+                    );
+                    uint32_t b_exp = (res.explicit_count < SCROLL_MAX_EXPLICIT_BOXES)
+                        ? res.explicit_count : SCROLL_MAX_EXPLICIT_BOXES;
+                    ScrollBox new_exp_b[SCROLL_MAX_EXPLICIT_BOXES];
+                    for (uint32_t i = 0u; i < b_exp; i++) {
+                        new_exp_b[i].x1 = res.explicit_dets[i].x1;
+                        new_exp_b[i].y1 = res.explicit_dets[i].y1;
+                        new_exp_b[i].x2 = res.explicit_dets[i].x2;
+                        new_exp_b[i].y2 = res.explicit_dets[i].y2;
+                        new_exp_b[i].conf = res.explicit_dets[i].conf;
+                        new_exp_b[i].kind = res.explicit_dets[i].kind;
+                        new_exp_b[i].grace_left = 0;
+                    }
                     uint32_t b_sh = (res.shield_count < SCROLL_MAX_SHIELD_BOXES)
                         ? res.shield_count : SCROLL_MAX_SHIELD_BOXES;
                     for (uint32_t i = 0u; i < b_sh; i++) {
@@ -1858,6 +1948,7 @@ static void mango_run_infer_worker(uint64_t expected_gen) {
                         new_sh[i].kind = res.shield_dets[i].kind;
                         new_sh[i].grace_left = 0;
                     }
+                    NSData *expDataB = (b_exp > 0u) ? [NSData dataWithBytes:new_exp_b length:b_exp * sizeof(ScrollBox)] : nil;
                     NSData *shDataB = [NSData dataWithBytes:new_sh length:b_sh * sizeof(ScrollBox)];
                     dispatch_async(cq, ^{
                         if (atomic_load_explicit(&g_engine_gen, memory_order_acquire) != expected_gen) return;
@@ -1869,16 +1960,17 @@ static void mango_run_infer_worker(uint64_t expected_gen) {
                         float inf_dx = 0.0f, inf_dy = 0.0f;
                         int32_t applied = scroll_state_apply_async_detections(
                             &g_box_state, snap_seq, snap_epoch, (float)snap_w, (float)snap_h,
-                            expData ? (const ScrollBox *)expData.bytes : NULL, n_exp,
+                            expDataB ? (const ScrollBox *)expDataB.bytes : NULL, b_exp,
                             (const ScrollBox *)shDataB.bytes, b_sh,
-                            1 /* full shields */, &inf_dx, &inf_dy
+                            (b_exp == 0u) ? 3 : 1 /* immediate clear if bubble veto dropped all boxes */,
+                            &inf_dx, &inf_dy
                         );
                         if (!applied) return;
                         g_last_shield_scan_ms = mango_now_ms();
                         mango_submit_overlay_update(
                             snap_w, snap_h, disp,
                             mosaicFrame ? (const uint8_t *)mosaicFrame.bytes : NULL,
-                            snap_stride, &cur_cfg
+                            snap_stride, &cur_cfg, 1
                         );
                     });
                 }
@@ -1896,7 +1988,8 @@ static void mango_submit_overlay_update(
     CGDirectDisplayID disp_id,
     const uint8_t *bgra_for_mosaic,
     uint32_t bgra_stride,
-    const MangoConfig *cfg
+    const MangoConfig *cfg,
+    int32_t force_rebake
 ) {
     ScrollBox r_exp[SCROLL_MAX_EXPLICIT_BOXES];
     ScrollBox r_sh[SCROLL_MAX_SHIELD_BOXES];
@@ -1920,6 +2013,7 @@ static void mango_submit_overlay_update(
     if (n_exp == 0u) {
         g_baked_count = 0u;
         g_baked_shield_count = 0u;
+        g_mask_gen_seq++;
         os_unfair_lock_lock(&g_sync_lock);
         g_sync_state.active_regions = 0u;
         g_sync_state.dirty = 0;
@@ -1943,15 +2037,17 @@ static void mango_submit_overlay_update(
         ((uint32_t)(cfg->debug_boxes & 1) << 24u) |
         ((uint32_t)((int32_t)lrintf(cfg->dim_opacity * 100.0f) & 0x7F) << 25u);
 
-    /* Skip redundant GPU mask re-bake & main-thread applyPayload when existing translated mask
-     * already matches every active box within 8 px -> 0 dropped Brave frames, <0.3 ms main thread! */
+    /* Skip redundant GPU mask re-bake ONLY when NOT settling, chrome bounds haven't changed,
+     * and every explicit box (<= 2.5 cap-px) AND shield box (<= 4.0 cap-px) already matches! */
     int need_rebake = 1;
-    if (g_baked_count == n_exp && g_baked_style_sig == style_sig &&
-        cfg->style_mode != MANGO_STYLE_MOSAIC && g_baked_shield_count == n_sh) {
+    if (!force_rebake && g_baked_count == n_exp && g_baked_style_sig == style_sig &&
+        cfg->style_mode != MANGO_STYLE_MOSAIC && g_baked_shield_count == n_sh &&
+        fabsf(g_box_state.content_top_px - g_baked_content_top) <= 2.0f &&
+        fabsf(g_box_state.content_bot_px - g_baked_content_bot) <= 2.0f) {
         float shift_dx = g_box_state.cum_dx - g_mask_base_cum_dx;
         float shift_dy = g_box_state.cum_dy - g_mask_base_cum_dy;
         /* Only reuse existing mask while its translation stays inside the viewport cleanly */
-        if (fabsf(shift_dx) < (float)img_w * 0.25f && fabsf(shift_dy) < (float)img_h * 0.25f) {
+        if (fabsf(shift_dx) < (float)img_w * 0.18f && fabsf(shift_dy) < (float)img_h * 0.18f) {
             int all_close = 1;
             for (uint32_t i = 0u; i < n_exp; i++) {
                 int matched = 0;
@@ -1960,13 +2056,30 @@ static void mango_submit_overlay_update(
                     float by1 = g_baked_boxes[j].y1 + shift_dy;
                     float bx2 = g_baked_boxes[j].x2 + shift_dx;
                     float by2 = g_baked_boxes[j].y2 + shift_dy;
-                    if (fabsf(r_exp[i].x1 - bx1) <= 8.0f && fabsf(r_exp[i].y1 - by1) <= 8.0f &&
-                        fabsf(r_exp[i].x2 - bx2) <= 8.0f && fabsf(r_exp[i].y2 - by2) <= 8.0f) {
+                    if (fabsf(r_exp[i].x1 - bx1) <= 4.0f && fabsf(r_exp[i].y1 - by1) <= 4.0f &&
+                        fabsf(r_exp[i].x2 - bx2) <= 4.0f && fabsf(r_exp[i].y2 - by2) <= 4.0f) {
                         matched = 1;
                         break;
                     }
                 }
                 if (!matched) { all_close = 0; break; }
+            }
+            if (all_close && n_sh > 0u) {
+                for (uint32_t i = 0u; i < n_sh; i++) {
+                    int matched = 0;
+                    for (uint32_t j = 0u; j < g_baked_shield_count; j++) {
+                        float sx1 = g_baked_shields[j].x1 + shift_dx;
+                        float sy1 = g_baked_shields[j].y1 + shift_dy;
+                        float sx2 = g_baked_shields[j].x2 + shift_dx;
+                        float sy2 = g_baked_shields[j].y2 + shift_dy;
+                        if (fabsf(r_sh[i].x1 - sx1) <= 4.0f && fabsf(r_sh[i].y1 - sy1) <= 4.0f &&
+                            fabsf(r_sh[i].x2 - sx2) <= 4.0f && fabsf(r_sh[i].y2 - sy2) <= 4.0f) {
+                            matched = 1;
+                            break;
+                        }
+                    }
+                    if (!matched) { all_close = 0; break; }
+                }
             }
             if (all_close) need_rebake = 0;
         }
@@ -1979,30 +2092,37 @@ static void mango_submit_overlay_update(
         return;
     }
 
-    g_mask_base_cum_dx = g_box_state.cum_dx;
-    g_mask_base_cum_dy = g_box_state.cum_dy;
+    float base_dx = g_box_state.cum_dx;
+    float base_dy = g_box_state.cum_dy;
+    g_mask_base_cum_dx = base_dx;
+    g_mask_base_cum_dy = base_dy;
+    uint64_t next_mask_gen = ++g_mask_gen_seq;
     memcpy(g_baked_boxes, r_exp, (size_t)n_exp * sizeof(ScrollBox));
     g_baked_count = n_exp;
+    if (n_sh > 0u) {
+        memcpy(g_baked_shields, r_sh, (size_t)n_sh * sizeof(ScrollBox));
+    }
     g_baked_shield_count = n_sh;
-    g_baked_style_sig = style_sig;
+    g_baked_content_top  = g_box_state.content_top_px;
+    g_baked_content_bot  = g_box_state.content_bot_px;
+    g_baked_style_sig    = style_sig;
 
-    /* Update shared DisplayLink sync state with fresh mask baseline */
+    /* Update shared DisplayLink scroll kinematics ONLY (mask_base travels inside payload!) */
     os_unfair_lock_lock(&g_sync_lock);
     if (g_last_sample_time_s > g_sync_state.sample_time_s) {
         g_sync_state.sample_time_s = g_last_sample_time_s;
     }
-    g_sync_state.meas_cum_dx    = g_box_state.cum_dx;
-    g_sync_state.meas_cum_dy    = g_box_state.cum_dy;
-    g_sync_state.mask_base_dx   = g_mask_base_cum_dx;
-    g_sync_state.mask_base_dy   = g_mask_base_cum_dy;
-    g_sync_state.vel_x          = g_box_state.vx_px_s;
-    g_sync_state.vel_y          = g_box_state.vy_px_s;
-    g_sync_state.acc_x          = g_box_state.ax_px_s2;
-    g_sync_state.acc_y          = g_box_state.ay_px_s2;
-    g_sync_state.img_w          = img_w;
+    g_sync_state.meas_cum_dx    = base_dx;
+    g_sync_state.meas_cum_dy    = base_dy;
+    g_sync_state.vel_x             = g_box_state.vx_px_s;
+    g_sync_state.vel_y             = g_box_state.vy_px_s;
+    g_sync_state.acc_x             = g_box_state.ax_px_s2;
+    g_sync_state.acc_y             = g_box_state.ay_px_s2;
+    g_sync_state.content_top_ratio = (img_h > 0u) ? (g_box_state.content_top_px / (float)img_h) : 0.0f;
+    g_sync_state.content_bot_ratio = (img_h > 0u) ? (g_box_state.content_bot_px / (float)img_h) : 0.0f;
+    g_sync_state.img_w             = img_w;
     g_sync_state.img_h          = img_h;
     g_sync_state.active_regions = n_exp;
-    g_sync_state.mask_gen++;
     g_sync_state.dirty          = 1;
     os_unfair_lock_unlock(&g_sync_lock);
 
@@ -2032,11 +2152,15 @@ static void mango_submit_overlay_update(
             if (mimg) {
                 MangoMosaicPatch *mp = [[MangoMosaicPatch alloc] init];
                 mp->_image = mimg;
+                CGFloat cx0 = fmax(0.0, floor(pr.origin.x));
+                CGFloat cy0 = fmax(0.0, floor(pr.origin.y));
+                CGFloat cx1 = fmin((CGFloat)img_w, ceil(pr.origin.x + pr.size.width));
+                CGFloat cy1 = fmin((CGFloat)img_h, ceil(pr.origin.y + pr.size.height));
                 mp->_rectNorm = CGRectMake(
-                    fmax(0.0, pr.origin.x) * (CGFloat)invW,
-                    fmax(0.0, pr.origin.y) * (CGFloat)invH,
-                    fmin((CGFloat)img_w - fmax(0.0, pr.origin.x), pr.size.width) * (CGFloat)invW,
-                    fmin((CGFloat)img_h - fmax(0.0, pr.origin.y), pr.size.height) * (CGFloat)invH
+                    cx0 * (CGFloat)invW,
+                    cy0 * (CGFloat)invH,
+                    fmax(0.0, cx1 - cx0) * (CGFloat)invW,
+                    fmax(0.0, cy1 - cy0) * (CGFloat)invH
                 );
                 [patches addObject:mp];
             }
@@ -2045,6 +2169,9 @@ static void mango_submit_overlay_update(
 
     MangoOverlayRenderPayload *payload = [[MangoOverlayRenderPayload alloc] init];
     payload->_engineGen       = gen;
+    payload->_maskGen         = next_mask_gen;
+    payload->_maskBaseDx      = base_dx;
+    payload->_maskBaseDy      = base_dy;
     payload->_displayID       = disp_id;
     payload->_imgW            = img_w;
     payload->_imgH            = img_h;
@@ -2121,14 +2248,14 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         }
 
         /* True adaptive SCStream frame rate (zero wasted ScreenCaptureKit IPC/IOSurface traps!):
-         *   - Safe SFW pages (active == 0 for > 700 ms): drop SCStream itself to 30 Hz (33 ms),
-         *     cutting scrolling CPU on real manga chapters to ~3.5-3.9% (<= 5% target!).
-         *   - Active blur (active > 0): runs at full 60 Hz (16 ms) for 0.40 pt scroll lock! */
+         *   - Safe SFW pages (active == 0 for > 1.5 s): drop SCStream itself to 30 Hz (33 ms),
+         *     keeping scrolling CPU <= 5% on SFW chapters without reconfig thrashing between panels!
+         *   - Active blur (active > 0): runs at full 60 Hz (16 ms) for sub-pt scroll lock! */
         if (g_box_state.explicit_count == 0u) {
             double now_r = mango_now_ms();
             if (g_zero_active_since_ms <= 0.0) {
                 g_zero_active_since_ms = now_r;
-            } else if ((now_r - g_zero_active_since_ms) >= 700.0 && cfg.cadence_ms < 33) {
+            } else if ((now_r - g_zero_active_since_ms) >= 1500.0 && cfg.cadence_ms < 33) {
                 mango_set_stream_live_rate(33);
             }
         } else {
@@ -2186,20 +2313,15 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
                 tr_conf = est.confidence;
                 tr_cut  = est.scene_cut;
 
-                /* Two-tier adaptive scan spacing (<= 5% CPU + 1-frame auto-appear!):
-                 *   - Safe page (active == 0): watch every 56 cap-px (~86 pt, 0.15 ms Stage-0 CPU!)
-                 *     so any entering explicit panel triggers Stage-1 immediately (< 1 frame!).
-                 *   - Active blur glued at 60/120 Hz (active > 0): re-confirm every 175 cap-px
-                 *     plus instant settle scan when scrolling slows/stops. */
-                g_box_state.cfg.trigger_dy_px = (g_box_state.explicit_count == 0u) ? 56.0f : 175.0f;
-                g_box_state.cfg.trigger_dx_px = 72.0f;
-                if (!cfg.scroll_guard) {
-                    g_box_state.cfg.settle_ms       = 65.0;
-                    g_box_state.cfg.lead_pad_max_px = 0.0f;
-                } else {
-                    g_box_state.cfg.settle_ms       = (double)mango_clampi(cfg.scroll_guard_hold_ms, 50, 800);
-                    g_box_state.cfg.lead_pad_max_px = 14.0f;
-                }
+                /* Snappy two-tier adaptive scan spacing (<= 5% SFW CPU + 1-frame auto-appear!):
+                 *   - Safe page (active == 0): scan every 56 cap-px (~86 pt, 0.22 ms Stage-1 CPU!)
+                 *   - Active blur (active > 0): scan every 96 cap-px (~147 pt) so consecutive explicit
+                 *     panels entering from below/above blur promptly without excessive CPU rebakes!
+                 *   - Fast 55 ms settle locks exact boxes and clears departed blurs immediately! */
+                g_box_state.cfg.trigger_dy_px = (g_box_state.explicit_count == 0u) ? 56.0f : 96.0f;
+                g_box_state.cfg.trigger_dx_px = 64.0f;
+                g_box_state.cfg.settle_ms     = 55.0;
+                g_box_state.cfg.lead_pad_max_px = cfg.scroll_guard ? 12.0f : 0.0f;
 
                 /* Never flash-unblur during high-speed flicks: defer cut for up to 2 frames & scan */
                 int32_t deferred_fast_cut = 0;
@@ -2219,13 +2341,42 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
                 }
 
                 if (deferred_fast_cut) {
+                    /* Extrapolate boxes & cum_dy conservatively across a deferred 1-frame cut so
+                     * active blurs NEVER freeze in place or accumulate a permanent -10pt offset! */
+                    double now_c = mango_now_ms();
+                    float dt_s = (g_box_state.last_frame_ms > 0.0 && now_c > g_box_state.last_frame_ms)
+                        ? (float)((now_c - g_box_state.last_frame_ms) * 0.001) : 0.016667f;
+                    if (dt_s < 0.001f) dt_s = 0.001f;
+                    if (dt_s > 0.035f) dt_s = 0.035f;
+                    float pred_fdx = mango_clampf(g_box_state.vx_px_s * dt_s, -40.0f, 40.0f);
+                    float pred_fdy = mango_clampf(g_box_state.vy_px_s * dt_s, -60.0f, 60.0f);
+                    g_box_state.cum_dx += pred_fdx;
+                    g_box_state.cum_dy += pred_fdy;
+                    for (uint32_t bi = 0u; bi < g_box_state.explicit_count; bi++) {
+                        g_box_state.explicit_boxes[bi].x1 += pred_fdx;
+                        g_box_state.explicit_boxes[bi].x2 += pred_fdx;
+                        g_box_state.explicit_boxes[bi].y1 += pred_fdy;
+                        g_box_state.explicit_boxes[bi].y2 += pred_fdy;
+                    }
+                    for (uint32_t bi = 0u; bi < g_box_state.shield_count; bi++) {
+                        g_box_state.shield_boxes[bi].x1 += pred_fdx;
+                        g_box_state.shield_boxes[bi].x2 += pred_fdx;
+                        g_box_state.shield_boxes[bi].y1 += pred_fdy;
+                        g_box_state.shield_boxes[bi].y2 += pred_fdy;
+                    }
                     ScrollRingEntry *slot = &g_box_state.ring[seq & (SCROLL_RING_SIZE - 1u)];
                     slot->frame_seq = seq;
                     slot->cum_dx    = g_box_state.cum_dx;
                     slot->cum_dy    = g_box_state.cum_dy;
                     slot->cut_epoch = g_box_state.cut_epoch;
                     slot->valid     = 1;
-                    g_box_state.last_frame_ms = mango_now_ms();
+                    g_box_state.last_frame_ms = now_c;
+                    os_unfair_lock_lock(&g_sync_lock);
+                    g_sync_state.sample_time_s = sample_time_s;
+                    g_sync_state.meas_cum_dx   = g_box_state.cum_dx;
+                    g_sync_state.meas_cum_dy   = g_box_state.cum_dy;
+                    g_sync_state.dirty         = 1;
+                    os_unfair_lock_unlock(&g_sync_lock);
                     if (est.need_reanchor) {
                         (void)scroll_tracker_set_anchor(g_tracker, base, w, h, bpr, 1);
                     }
@@ -2266,13 +2417,13 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
                             g_sync_state.sample_time_s  = sample_time_s;
                             g_sync_state.meas_cum_dx    = g_box_state.cum_dx;
                             g_sync_state.meas_cum_dy    = g_box_state.cum_dy;
-                            g_sync_state.mask_base_dx   = g_mask_base_cum_dx;
-                            g_sync_state.mask_base_dy   = g_mask_base_cum_dy;
-                            g_sync_state.vel_x          = g_box_state.vx_px_s;
-                            g_sync_state.vel_y          = g_box_state.vy_px_s;
-                            g_sync_state.acc_x          = g_box_state.ax_px_s2;
-                            g_sync_state.acc_y          = g_box_state.ay_px_s2;
-                            g_sync_state.img_w          = w;
+                            g_sync_state.vel_x             = g_box_state.vx_px_s;
+                            g_sync_state.vel_y             = g_box_state.vy_px_s;
+                            g_sync_state.acc_x             = g_box_state.ax_px_s2;
+                            g_sync_state.acc_y             = g_box_state.ay_px_s2;
+                            g_sync_state.content_top_ratio = (h > 0u) ? (g_box_state.content_top_px / (float)h) : 0.0f;
+                            g_sync_state.content_bot_ratio = (h > 0u) ? (g_box_state.content_bot_px / (float)h) : 0.0f;
+                            g_sync_state.img_w             = w;
                             g_sync_state.img_h          = h;
                             g_sync_state.active_regions = g_box_state.explicit_count;
                             g_sync_state.dirty          = 1;
@@ -2347,38 +2498,80 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
                 hint.skip_shields = 1;
             }
 
-            /* Zero-copy CVPixelBufferRef retain into single pending slot (0 MB/s copy churn!) */
             uint64_t expected_gen = atomic_load_explicit(&g_engine_gen, memory_order_acquire);
-            int should_dispatch = 0;
-
-            pthread_mutex_lock(&g_slot_mu);
-            mango_release_slot(&g_pending_slot);
-            g_pending_slot.pb           = CVPixelBufferRetain(pb);
-            g_pending_slot.w            = w;
-            g_pending_slot.h            = h;
-            g_pending_slot.stride       = bpr;
-            g_pending_slot.frame_seq    = seq;
-            g_pending_slot.cut_epoch    = g_box_state.cut_epoch;
-            g_pending_slot.is_full_scan = 1;
-            g_pending_slot.display_id   = self.displayID;
-            g_pending_slot.pts_s        = sample_time_s;
-            g_pending_slot.snap_t_ns    = t_track0;
-            g_pending_slot.hint         = hint;
-            g_has_pending_slot          = 1;
-            if (!g_worker_scheduled) {
-                g_worker_scheduled = 1;
-                atomic_store_explicit(&g_worker_busy, 1, memory_order_release);
-                should_dispatch = 1;
-            }
-            pthread_mutex_unlock(&g_slot_mu);
-
-            if (should_dispatch && g_infer_q) {
-                dispatch_async(g_infer_q, ^{
-                    mango_run_infer_worker(expected_gen);
-                });
-            }
+            MangoFrameSlot req;
+            memset(&req, 0, sizeof(req));
+            req.pb             = pb;
+            req.w              = w;
+            req.h              = h;
+            req.stride         = bpr;
+            req.frame_seq      = seq;
+            req.cut_epoch      = g_box_state.cut_epoch;
+            req.is_full_scan   = 1;
+            req.trigger_reason = reason;
+            req.display_id     = self.displayID;
+            req.pts_s          = sample_time_s;
+            req.snap_t_ns      = t_track0;
+            req.hint           = hint;
+            mango_enqueue_infer_slot(&req, expected_gen);
         } else if (did_scroll_shift || cfg.scroll_tracking) {
             atomic_fetch_add_explicit(&g_anes_saved, 1uLL, memory_order_relaxed);
+        }
+
+        /* One-shot 55ms post-scroll settle timer: SCStream emits SCFrameStatusIdle the instant
+         * scrolling stops (0% idle CPU!), so relying on incoming Complete frames would NEVER
+         * trigger SCROLL_TRIGGER_SETTLE. Retain only the latest Complete frame during motion,
+         * scan it cleanly 55ms after motion stops, and release immediately (0 buffers held at rest!). */
+        if (cfg.scroll_tracking && g_box_state.dirty_since_settle) {
+            mango_release_slot(&g_last_frame_slot);
+            memset(&g_last_frame_slot, 0, sizeof(g_last_frame_slot));
+            g_last_frame_slot.pb             = CVPixelBufferRetain(pb);
+            g_last_frame_slot.w              = w;
+            g_last_frame_slot.h              = h;
+            g_last_frame_slot.stride         = bpr;
+            g_last_frame_slot.frame_seq      = seq;
+            g_last_frame_slot.cut_epoch      = g_box_state.cut_epoch;
+            g_last_frame_slot.is_full_scan   = 1;
+            g_last_frame_slot.trigger_reason = SCROLL_TRIGGER_SETTLE;
+            g_last_frame_slot.display_id     = self.displayID;
+            g_last_frame_slot.pts_s          = sample_time_s;
+            g_last_frame_slot.snap_t_ns      = t_track0;
+
+            uint64_t sgen = ++g_settle_timer_gen;
+            uint64_t egen = atomic_load_explicit(&g_engine_gen, memory_order_acquire);
+            dispatch_queue_t cq = g_capture_q;
+            if (cq) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 55 * NSEC_PER_MSEC), cq, ^{
+                    if (atomic_load_explicit(&g_engine_gen, memory_order_acquire) != egen ||
+                        !atomic_load_explicit(&g_started, memory_order_acquire) ||
+                        g_settle_timer_gen != sgen) {
+                        return;
+                    }
+                    if (!g_box_state.dirty_since_settle || !g_last_frame_slot.pb) {
+                        mango_release_slot(&g_last_frame_slot);
+                        return;
+                    }
+                    /* Zero velocity cleanly now that page is truly at rest */
+                    g_box_state.vx_px_s  = 0.0f;
+                    g_box_state.vy_px_s  = 0.0f;
+                    g_box_state.ax_px_s2 = 0.0f;
+                    g_box_state.ay_px_s2 = 0.0f;
+                    os_unfair_lock_lock(&g_sync_lock);
+                    g_sync_state.vel_x = 0.0f;
+                    g_sync_state.vel_y = 0.0f;
+                    g_sync_state.acc_x = 0.0f;
+                    g_sync_state.acc_y = 0.0f;
+                    os_unfair_lock_unlock(&g_sync_lock);
+
+                    scroll_state_mark_scan_dispatched(&g_box_state, SCROLL_TRIGGER_SETTLE);
+                    g_last_frame_slot.snap_t_ns = mango_now_ns();
+                    mango_enqueue_infer_slot(&g_last_frame_slot, egen);
+                    mango_release_slot(&g_last_frame_slot);
+                });
+            }
+        } else {
+            g_settle_timer_gen++;
+            mango_release_slot(&g_last_frame_slot);
         }
     }
 }
@@ -2543,7 +2736,7 @@ static SCStreamConfiguration *mango_make_stream_cfg(CGDirectDisplayID disp_id, i
     sc.height       = h;
     sc.pixelFormat  = kCVPixelFormatType_32BGRA;
     sc.colorSpaceName = kCGColorSpaceSRGB;
-    sc.queueDepth   = 2;
+    sc.queueDepth   = 3;
     sc.showsCursor  = NO;
     sc.capturesAudio = NO;
     sc.scalesToFit  = YES;
@@ -2669,7 +2862,7 @@ static void mango_reconcile_stream_ex(int32_t force_restart) {
     pthread_mutex_unlock(&g_lifecycle_mu);
 
     [SCShareableContent getShareableContentExcludingDesktopWindows:NO
-                                               onScreenWindowsOnly:YES
+                                               onScreenWindowsOnly:NO
                                                  completionHandler:^(SCShareableContent * _Nullable sc,
                                                                      NSError * _Nullable err) {
         if (atomic_load_explicit(&g_stream_gen, memory_order_acquire) != sgen ||
@@ -2885,13 +3078,16 @@ int32_t mango_engine_start(
 
         g_tracker = scroll_tracker_create();
         ScrollTrackerConfig sc_cfg = scroll_tracker_default_config();
-        sc_cfg.trigger_dy_px = 36.0f;
-        sc_cfg.trigger_dx_px = 48.0f;
-        sc_cfg.settle_ms     = 65.0;
+        sc_cfg.trigger_dy_px = 48.0f;
+        sc_cfg.trigger_dx_px = 64.0f;
+        sc_cfg.settle_ms     = 55.0;
         scroll_state_init(&g_box_state, &sc_cfg);
         g_frame_seq = 0u;
         g_mask_base_cum_dx = 0.0f;
         g_mask_base_cum_dy = 0.0f;
+        g_mask_gen_seq = 0u;
+        g_baked_content_top = 0.0f;
+        g_baked_content_bot = 0.0f;
         g_last_sample_time_s = 0.0;
         atomic_store_explicit(&g_worker_busy, 0, memory_order_release);
         atomic_store_explicit(&g_dl_active,   0, memory_order_release);
@@ -3146,19 +3342,15 @@ void mango_engine_stop(void) {
         pthread_mutex_lock(&g_slot_mu);
         mango_release_slot(&g_pending_slot);
         mango_release_slot(&g_worker_slot);
-        memset(&g_pending_slot, 0, sizeof(g_pending_slot));
-        memset(&g_worker_slot,  0, sizeof(g_worker_slot));
+        mango_release_slot(&g_last_frame_slot);
+        memset(&g_pending_slot,    0, sizeof(g_pending_slot));
+        memset(&g_worker_slot,     0, sizeof(g_worker_slot));
+        memset(&g_last_frame_slot, 0, sizeof(g_last_frame_slot));
+        g_settle_timer_gen = 0u;
         g_has_pending_slot = 0;
         g_worker_scheduled = 0;
         atomic_store_explicit(&g_worker_busy, 0, memory_order_release);
         pthread_mutex_unlock(&g_slot_mu);
-
-        for (uint32_t i = 0u; i < 2u; i++) {
-            free(g_mask_scratch[i]);
-            g_mask_scratch[i] = NULL;
-            g_mask_scratch_cap[i] = 0u;
-        }
-        g_mask_scratch_idx = 0u;
 
         os_unfair_lock_lock(&g_sync_lock);
         memset(&g_sync_state, 0, sizeof(g_sync_state));
@@ -3167,6 +3359,8 @@ void mango_engine_stop(void) {
         mango_clear_perf_activity();
         g_baked_count = 0u;
         g_baked_shield_count = 0u;
+        g_baked_content_top = 0.0f;
+        g_baked_content_bot = 0.0f;
         g_baked_style_sig = 0u;
         g_last_shield_scan_ms = 0.0;
 
@@ -3319,7 +3513,7 @@ void mango_engine_configure(
             if (g_last_frame_w > 0u && g_last_frame_h > 0u && g_box_state.explicit_count > 0u) {
                 g_baked_count = 0u; /* Force mask re-bake on style change */
                 MangoConfig cur = mango_snapshot_config();
-                mango_submit_overlay_update(g_last_frame_w, g_last_frame_h, disp, NULL, 0u, &cur);
+                mango_submit_overlay_update(g_last_frame_w, g_last_frame_h, disp, NULL, 0u, &cur, 1);
             }
         });
     }

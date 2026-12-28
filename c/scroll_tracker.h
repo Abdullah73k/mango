@@ -9,7 +9,7 @@ extern "C" {
 
 #define SCROLL_MAX_EXPLICIT_BOXES 64u
 #define SCROLL_MAX_SHIELD_BOXES   128u
-#define SCROLL_RING_SIZE          64u /* Power of 2 */
+#define SCROLL_RING_SIZE          128u /* Power of 2 */
 
 typedef enum ScrollTriggerReason {
     SCROLL_TRIGGER_NONE         = 0,
@@ -90,6 +90,8 @@ typedef struct ScrollBoxState {
     uint32_t  cut_epoch;
     float     content_top_px;   /* Learned fixed top chrome boundary (never blur navbar) */
     float     content_bot_px;   /* Learned fixed bottom chrome height */
+    uint32_t  chrome_top_streak;
+    uint32_t  chrome_bot_streak;
 
     ScrollRingEntry ring[SCROLL_RING_SIZE];
 } ScrollBoxState;

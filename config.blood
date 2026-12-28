@@ -1,6 +1,6 @@
 namespace noramlmanga
 
-pub const CONFIG_SCHEMA_VERSION: u32 = 4u32
+pub const CONFIG_SCHEMA_VERSION: u32 = 5u32
 
 @derive(std.Json, Eq, Show, Copy)
 pub enum BlurStyle {
@@ -201,12 +201,12 @@ pub struct ProtectionConfig {
     /// Real-time 0.23 ms vDSP scroll-delta repositioning + Delta-Y inflight compensation (DEFAULT ON)
     pub scroll_tracking: bool = true
     pub scroll_guard: bool = true
-    pub scroll_guard_hold_ms: u32 = 160u32
+    pub scroll_guard_hold_ms: u32 = 60u32
 }
 
 @derive(std.Json, Eq, Show, Copy)
 pub struct DetectionConfig {
-    pub gate_thresh: f32 = 0.15
+    pub gate_thresh: f32 = 0.0
     pub det_thresh: f32 = 0.45
     pub panel_det_thresh: f32 = 0.34
     pub force_detect: bool = false
@@ -287,9 +287,9 @@ priv fn abs_f32(x: f32) -> f32 {
 
 /// Returns the nearest sensitivity preset index: 0 = Light, 1 = Balanced, 2 = Strict.
 pub fn sensitivity_preset_index(det: DetectionConfig) -> u64 {
-    let d_light = abs_f32(det.gate_thresh - 0.25) + abs_f32(det.det_thresh - 0.55) + abs_f32(det.panel_det_thresh - 0.44)
-    let d_bal = abs_f32(det.gate_thresh - 0.15) + abs_f32(det.det_thresh - 0.45) + abs_f32(det.panel_det_thresh - 0.34)
-    let d_strict = abs_f32(det.gate_thresh - 0.10) + abs_f32(det.det_thresh - 0.35) + abs_f32(det.panel_det_thresh - 0.26)
+    let d_light = abs_f32(det.gate_thresh - 0.15) + abs_f32(det.det_thresh - 0.55) + abs_f32(det.panel_det_thresh - 0.44)
+    let d_bal = abs_f32(det.gate_thresh - 0.0) + abs_f32(det.det_thresh - 0.45) + abs_f32(det.panel_det_thresh - 0.34)
+    let d_strict = abs_f32(det.gate_thresh - 0.0) + abs_f32(det.det_thresh - 0.35) + abs_f32(det.panel_det_thresh - 0.26)
     if d_light <= d_bal && d_light <= d_strict {
         0u64
     } else if d_strict < d_bal && d_strict < d_light {
@@ -303,17 +303,17 @@ pub fn sensitivity_preset_index(det: DetectionConfig) -> u64 {
 pub fn apply_sensitivity_preset(mut det: DetectionConfig, ix: u64) {
     match ix {
         0u64 => {
-            det.gate_thresh = 0.25
+            det.gate_thresh = 0.15
             det.det_thresh = 0.55
             det.panel_det_thresh = 0.44
         }
         2u64 => {
-            det.gate_thresh = 0.10
+            det.gate_thresh = 0.0
             det.det_thresh = 0.35
             det.panel_det_thresh = 0.26
         }
         _ => {
-            det.gate_thresh = 0.15
+            det.gate_thresh = 0.0
             det.det_thresh = 0.45
             det.panel_det_thresh = 0.34
         }
@@ -321,7 +321,7 @@ pub fn apply_sensitivity_preset(mut det: DetectionConfig, ix: u64) {
 }
 
 pub fn sanitize_app_config(move config: AppConfig) -> AppConfig {
-    config.detection.gate_thresh = std.f32.clamp(config.detection.gate_thresh, 0.05, 0.90)
+    config.detection.gate_thresh = std.f32.clamp(config.detection.gate_thresh, 0.0, 0.90)
     config.detection.det_thresh = std.f32.clamp(config.detection.det_thresh, 0.20, 0.90)
     config.detection.panel_det_thresh = std.f32.clamp(config.detection.panel_det_thresh, 0.20, 0.90)
     config.detection.shields.bubble_thresh = std.f32.clamp(config.detection.shields.bubble_thresh, 0.15, 0.90)
@@ -441,8 +441,12 @@ pub fn load_app_config_from(path: str) -> AppConfig needs { std.sys.Fs, std.sys.
         }
     }
     if decoded.schema_version < CONFIG_SCHEMA_VERSION {
-        if abs_f32(decoded.detection.gate_thresh - 0.35) < 0.005 {
-            decoded.detection.gate_thresh = 0.15
+        if abs_f32(decoded.detection.gate_thresh - 0.35) < 0.005 ||
+            abs_f32(decoded.detection.gate_thresh - 0.15) < 0.005 {
+            decoded.detection.gate_thresh = 0.0
+        }
+        if decoded.protection.scroll_guard_hold_ms == 160u32 {
+            decoded.protection.scroll_guard_hold_ms = 60u32
         }
         decoded.schema_version = CONFIG_SCHEMA_VERSION
     }

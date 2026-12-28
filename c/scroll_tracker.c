@@ -117,15 +117,15 @@ int32_t scroll_tracker_has_vdsp(void) {
 
 ScrollTrackerConfig scroll_tracker_default_config(void) {
     ScrollTrackerConfig c;
-    c.trigger_dy_px    = 36.0f;
-    c.trigger_dx_px    = 48.0f;
-    c.settle_ms        = 65.0;
-    c.offscreen_margin = 32.0f;
-    c.lead_pad_gain_s  = 0.016f;
-    c.lead_pad_max_px  = 14.0f;
-    c.grace_frames     = 3;
+    c.trigger_dy_px    = 48.0f;
+    c.trigger_dx_px    = 64.0f;
+    c.settle_ms        = 55.0;
+    c.offscreen_margin = 24.0f;
+    c.lead_pad_gain_s  = 0.014f;
+    c.lead_pad_max_px  = 12.0f;
+    c.grace_frames     = 2;
     c.iou_merge_thresh = 0.30f;
-    c.ema_new_weight   = 0.75f;
+    c.ema_new_weight   = 0.80f;
     return c;
 }
 
@@ -508,7 +508,9 @@ int32_t scroll_tracker_set_anchor(
         );
     }
 
-    /* 2. Build half-res 8-bit anchor luma map (w/2 x h/2) -> 4x faster re-anchor, 4x less RAM! */
+    /* 2. Build anti-aliased 2x2 box-averaged half-res 8-bit anchor luma map (w/2 x h/2).
+     *    2x2 box averaging eliminates 1-2px B&W manga ink-line aliasing in verify_shift_256
+     *    that otherwise caused false scene_cut=1 on crisp manga pages with Brave chrome! */
     uint32_t lw = (w + 1u) >> 1u;
     uint32_t lh = (h + 1u) >> 1u;
     t->anchor_lw = lw;
@@ -523,12 +525,23 @@ int32_t scroll_tracker_set_anchor(
     }
 
     for (uint32_t hy = 0u; hy < lh; hy++) {
-        uint32_t sy = hy << 1u;
-        const uint8_t *srow = pixels + (size_t)sy * (size_t)stride;
+        uint32_t sy0 = hy << 1u;
+        uint32_t sy1 = (sy0 + 1u < h) ? (sy0 + 1u) : sy0;
+        const uint8_t *r0 = pixels + (size_t)sy0 * (size_t)stride;
+        const uint8_t *r1 = pixels + (size_t)sy1 * (size_t)stride;
         uint8_t *drow = t->anchor_luma + (size_t)hy * (size_t)lw;
         for (uint32_t hx = 0u; hx < lw; hx++) {
-            const uint8_t *p = srow + (size_t)(hx << 1u) * 4u;
-            drow[hx] = (uint8_t)(((uint32_t)p[0] + ((uint32_t)p[1] << 1u) + (uint32_t)p[2] + 2u) >> 2u);
+            uint32_t sx0 = hx << 1u;
+            uint32_t sx1 = (sx0 + 1u < w) ? (sx0 + 1u) : sx0;
+            const uint8_t *p00 = r0 + (size_t)sx0 * 4u;
+            const uint8_t *p01 = r0 + (size_t)sx1 * 4u;
+            const uint8_t *p10 = r1 + (size_t)sx0 * 4u;
+            const uint8_t *p11 = r1 + (size_t)sx1 * 4u;
+            uint32_t l00 = (uint32_t)p00[0] + ((uint32_t)p00[1] << 1u) + (uint32_t)p00[2];
+            uint32_t l01 = (uint32_t)p01[0] + ((uint32_t)p01[1] << 1u) + (uint32_t)p01[2];
+            uint32_t l10 = (uint32_t)p10[0] + ((uint32_t)p10[1] << 1u) + (uint32_t)p10[2];
+            uint32_t l11 = (uint32_t)p11[0] + ((uint32_t)p11[1] << 1u) + (uint32_t)p11[2];
+            drow[hx] = (uint8_t)((l00 + l01 + l10 + l11 + 8u) >> 4u);
         }
     }
 
@@ -573,10 +586,11 @@ static float psr_weighted_median(const float *vals, const float *weights, uint32
     return sv[count - 1u];
 }
 
-/* Bilinear sample from half-res anchor luma map at full-res float coordinates (fx, fy). */
+/* Bilinear sample from 2x2 box-averaged half-res anchor luma map at full-res coordinates (fx, fy).
+ * Note: texel (hx, hy) is centered at full-res (2*hx + 0.5, 2*hy + 0.5), so hx = (fx - 0.5) * 0.5. */
 static inline float sample_anchor_luma_bilinear(const ScrollTracker *t, float fx, float fy) {
-    float hx = fx * 0.5f;
-    float hy = fy * 0.5f;
+    float hx = (fx - 0.5f) * 0.5f;
+    float hy = (fy - 0.5f) * 0.5f;
     float max_x = (float)(t->anchor_lw - 1u);
     float max_y = (float)(t->anchor_lh - 1u);
     if (hx < 0.0f) hx = 0.0f; else if (hx > max_x) hx = max_x;
@@ -594,6 +608,26 @@ static inline float sample_anchor_luma_bilinear(const ScrollTracker *t, float fx
     float top = (float)r0[x0] * (1.0f - tx) + (float)r0[x1] * tx;
     float bot = (float)r1[x0] * (1.0f - tx) + (float)r1[x1] * tx;
     return top * (1.0f - ty) + bot * ty;
+}
+
+/* Matching 2x2 box-averaged luma of current frame centered at (ix + 0.5, iy + 0.5). */
+static inline float sample_curr_luma_2x2(
+    const uint8_t *pixels, uint32_t w, uint32_t h, uint32_t stride, uint32_t ix, uint32_t iy
+) {
+    uint32_t ix1 = (ix + 1u < w) ? (ix + 1u) : ix;
+    uint32_t iy1 = (iy + 1u < h) ? (iy + 1u) : iy;
+    const uint8_t *r0 = pixels + (size_t)iy  * (size_t)stride;
+    const uint8_t *r1 = pixels + (size_t)iy1 * (size_t)stride;
+    const uint8_t *p00 = r0 + (size_t)ix  * 4u;
+    const uint8_t *p01 = r0 + (size_t)ix1 * 4u;
+    const uint8_t *p10 = r1 + (size_t)ix  * 4u;
+    const uint8_t *p11 = r1 + (size_t)ix1 * 4u;
+    uint32_t s =
+        ((uint32_t)p00[0] + ((uint32_t)p00[1] << 1u) + (uint32_t)p00[2]) +
+        ((uint32_t)p01[0] + ((uint32_t)p01[1] << 1u) + (uint32_t)p01[2]) +
+        ((uint32_t)p10[0] + ((uint32_t)p10[1] << 1u) + (uint32_t)p10[2]) +
+        ((uint32_t)p11[0] + ((uint32_t)p11[1] << 1u) + (uint32_t)p11[2]);
+    return (float)s * 0.0625f;
 }
 
 static void verify_shift_256(
@@ -618,14 +652,15 @@ static void verify_shift_256(
     if (ov_y0 < (int32_t)y_top) ov_y0 = (int32_t)y_top;
     if (ov_y1 > (int32_t)y_bot) ov_y1 = (int32_t)y_bot;
 
-    int32_t vx0 = (int32_t)((float)w * 0.16f) + (dx_int > 0 ? dx_int : 0);
-    int32_t vx1 = (int32_t)((float)w * 0.84f) + (dx_int < 0 ? dx_int : 0);
+    int32_t vx0 = (int32_t)((float)w * 0.20f) + (dx_int > 0 ? dx_int : 0);
+    int32_t vx1 = (int32_t)((float)w * 0.80f) + (dx_int < 0 ? dx_int : 0);
     int32_t vy0 = ov_y0 + 4;
     int32_t vy1 = ov_y1 - 4;
 
     double sad_shifted = 0.0;
     double sad_zero    = 0.0;
     uint32_t vpts      = 0u;
+    (void)is_bgra;
 
     if (vx1 > vx0 + 16 && vy1 > vy0 + 16) {
         const uint32_t gx = 16u;
@@ -636,21 +671,22 @@ static void verify_shift_256(
         for (uint32_t j = 0u; j < gy; j++) {
             float fy = (float)vy0 + ((float)j + 0.5f) * step_gy;
             uint32_t iy = (uint32_t)fy;
-            if (iy >= h) continue;
-            const uint8_t *crow = pixels + (size_t)iy * (size_t)stride;
-            float ay_exact = (float)iy - est_dy;
-            if (ay_exact < 0.0f || ay_exact >= (float)(h - 1u)) continue;
+            if (iy + 1u >= h) continue;
+            float cy_center = (float)iy + 0.5f;
+            float ay_exact = cy_center - est_dy;
+            if (ay_exact < 0.5f || ay_exact >= (float)h - 1.5f) continue;
 
             for (uint32_t i = 0u; i < gx; i++) {
                 float fx = (float)vx0 + ((float)i + 0.5f) * step_gx;
                 uint32_t ix = (uint32_t)fx;
-                if (ix >= w) continue;
-                float ax = (float)ix - est_dx;
-                if (ax < 0.0f || ax >= (float)(w - 1u)) continue;
+                if (ix + 1u >= w) continue;
+                float cx_center = (float)ix + 0.5f;
+                float ax = cx_center - est_dx;
+                if (ax < 0.5f || ax >= (float)w - 1.5f) continue;
 
-                float lc = pixel_luma_approx(crow + (size_t)ix * 4u, is_bgra);
+                float lc = sample_curr_luma_2x2(pixels, w, h, stride, ix, iy);
                 float la_shift = sample_anchor_luma_bilinear(t, ax, ay_exact);
-                float la_zero  = sample_anchor_luma_bilinear(t, (float)ix, (float)iy);
+                float la_zero  = sample_anchor_luma_bilinear(t, cx_center, cy_center);
                 sad_shifted += (double)fabsf(lc - la_shift);
                 sad_zero    += (double)fabsf(lc - la_zero);
                 vpts++;
@@ -1013,7 +1049,10 @@ int32_t scroll_tracker_estimate(
     if (vpts < 32u) {
         hard_fail = 1;
     }
-    if (verify_ratio > 0.70f && mean_sad_shift > 10.0f) {
+    /* On mostly-white manga pages with strong unanimous strip consensus, sad_zero is small;
+     * do not false-cut solely on verify_ratio when >=5 strips lock cleanly and SAD is low. */
+    int32_t strong_consensus = (inliers >= 5 && med_psr >= 10.0f && mean_sad_shift < 18.0f) ? 1 : 0;
+    if (!strong_consensus && verify_ratio > 0.70f && mean_sad_shift > 10.0f) {
         hard_fail = 1;
     }
     if (mean_sad_shift > 28.0f) {
@@ -1054,8 +1093,8 @@ int32_t scroll_tracker_estimate(
         t->prev_anchor_dy  = est_dy;
 
         float content_h = (float)(y_bot - y_top);
-        int32_t far_y = (fabsf(est_dy) > 0.22f * content_h) ? 1 : 0;
-        int32_t far_x = (fabsf(est_dx) > 0.22f * (float)w) ? 1 : 0;
+        int32_t far_y = (fabsf(est_dy) > 0.14f * content_h) ? 1 : 0;
+        int32_t far_x = (fabsf(est_dx) > 0.18f * (float)w) ? 1 : 0;
         out_est->need_reanchor = (far_y || far_x) ? 1 : 0;
     }
     return 0;
@@ -1140,6 +1179,10 @@ ScrollTriggerReason scroll_state_on_frame(
         st->ay_px_s2 = 0.0f;
         st->dirty_since_settle = 0;
         st->last_motion_ms = now_ms;
+        st->content_top_px = 0.0f;
+        st->content_bot_px = 0.0f;
+        st->chrome_top_streak = 0u;
+        st->chrome_bot_streak = 0u;
         reason = SCROLL_TRIGGER_SCENE_CUT;
     } else {
         float fdx = est->frame_dx;
@@ -1178,16 +1221,34 @@ ScrollTriggerReason scroll_state_on_frame(
         if (fabsf(fdx) >= 0.5f || fabsf(fdy) >= 0.5f) {
             st->last_motion_ms = now_ms;
             st->dirty_since_settle = 1;
-            /* Learn fixed browser navbar/footer boundaries dynamically from tracker chrome mask */
-            if (est->chrome_top_px >= 16u && est->chrome_top_px < (uint32_t)(img_h * 0.25f)) {
-                float obs_top = (float)(est->chrome_top_px > 2u ? (est->chrome_top_px - 2u) : 0u);
-                st->content_top_px = (st->content_top_px <= 0.0f)
-                    ? obs_top : fminf(st->content_top_px, obs_top);
-            }
-            if (est->chrome_bot_px >= 16u && est->chrome_bot_px < (uint32_t)(img_h * 0.25f)) {
-                float obs_bot = (float)(est->chrome_bot_px > 2u ? (est->chrome_bot_px - 2u) : 0u);
-                st->content_bot_px = (st->content_bot_px <= 0.0f)
-                    ? obs_bot : fminf(st->content_bot_px, obs_bot);
+            /* Learn fixed browser navbar/footer boundaries conservatively across >=2 real
+             * vertical scroll frames (capped at 16% top / 12% bottom so white page gutters
+             * never latch as chrome, and reset cleanly on fullscreen/cut). */
+            if (fabsf(fdy) >= 2.0f) {
+                uint32_t max_top_chrome = (uint32_t)(img_h * 0.16f);
+                uint32_t max_bot_chrome = (uint32_t)(img_h * 0.12f);
+                if (est->chrome_top_px >= 12u && est->chrome_top_px <= max_top_chrome) {
+                    st->chrome_top_streak++;
+                    if (st->chrome_top_streak >= 2u) {
+                        float obs_top = (float)(est->chrome_top_px > 2u ? (est->chrome_top_px - 2u) : 0u);
+                        st->content_top_px = (st->content_top_px <= 0.0f)
+                            ? obs_top : fminf(st->content_top_px, obs_top);
+                    }
+                } else if (est->chrome_top_px < 8u) {
+                    st->chrome_top_streak = 0u;
+                    st->content_top_px = 0.0f;
+                }
+                if (est->chrome_bot_px >= 12u && est->chrome_bot_px <= max_bot_chrome) {
+                    st->chrome_bot_streak++;
+                    if (st->chrome_bot_streak >= 2u) {
+                        float obs_bot = (float)(est->chrome_bot_px > 2u ? (est->chrome_bot_px - 2u) : 0u);
+                        st->content_bot_px = (st->content_bot_px <= 0.0f)
+                            ? obs_bot : fminf(st->content_bot_px, obs_bot);
+                    }
+                } else if (est->chrome_bot_px < 8u) {
+                    st->chrome_bot_streak = 0u;
+                    st->content_bot_px = 0.0f;
+                }
             }
             shift_and_prune_boxes(st->explicit_boxes, &st->explicit_count,
                                   fdx, fdy, img_w, img_h, st->cfg.offscreen_margin);
@@ -1255,12 +1316,22 @@ int32_t scroll_state_apply_async_detections(
     float inflight_dx = 0.0f;
     float inflight_dy = 0.0f;
     const ScrollRingEntry *slot = &st->ring[snapshot_frame_seq & (SCROLL_RING_SIZE - 1u)];
-    if (slot->valid && slot->frame_seq == snapshot_frame_seq && slot->cut_epoch == snapshot_cut_epoch) {
-        inflight_dx = st->cum_dx - slot->cum_dx;
-        inflight_dy = st->cum_dy - slot->cum_dy;
+    if (!slot->valid || slot->frame_seq != snapshot_frame_seq || slot->cut_epoch != snapshot_cut_epoch) {
+        /* Discard stale inference whose ring slot was overwritten instead of applying with inflight=0 */
+        return 0;
     }
+    inflight_dx = st->cum_dx - slot->cum_dx;
+    inflight_dy = st->cum_dy - slot->cum_dy;
     if (out_inflight_dx) *out_inflight_dx = inflight_dx;
     if (out_inflight_dy) *out_inflight_dy = inflight_dy;
+
+    /* is_full_scan conventions:
+     *   0 = partial scan (preserve unmatched boxes)
+     *   1 = mid-scroll full explicit + full shields
+     *   2 = mid-scroll full explicit, shields skipped (preserve translated shields)
+     *   3 = SETTLE full explicit + full shields (0 grace -> immediate clear + 100% snap!)
+     *   4 = SETTLE or safe-gate clear, shields skipped (0 grace -> immediate clear + 100% snap!) */
+    int is_settle_or_clear = (is_full_scan == 3 || is_full_scan == 4) ? 1 : 0;
 
     /* Transform newly detected explicit boxes forward by (inflight_dx, inflight_dy) */
     ScrollBox shifted_new[SCROLL_MAX_EXPLICIT_BOXES];
@@ -1281,14 +1352,16 @@ int32_t scroll_state_apply_async_detections(
         shifted_new[n_new++] = b;
     }
 
-    /* Merge via IoU + EMA + hysteresis grace frames (no flicker!) */
+    /* Merge via IoU + EMA + bounded hysteresis (ZERO permanent phantom blurs at rest!) */
     uint8_t matched_new[SCROLL_MAX_EXPLICIT_BOXES];
     memset(matched_new, 0, sizeof(matched_new));
 
     ScrollBox merged[SCROLL_MAX_EXPLICIT_BOXES];
     uint32_t n_merged = 0u;
-    float w_new = st->cfg.ema_new_weight;
+    float w_new = is_settle_or_clear ? 1.0f : st->cfg.ema_new_weight;
     float w_old = 1.0f - w_new;
+    float edge_top = (st->content_top_px > 0.0f ? st->content_top_px : 0.0f) + 24.0f;
+    float edge_bot = img_h - (st->content_bot_px > 0.0f ? st->content_bot_px : 0.0f) - 24.0f;
 
     for (uint32_t i = 0u; i < st->explicit_count; i++) {
         ScrollBox old_b = st->explicit_boxes[i];
@@ -1313,8 +1386,11 @@ int32_t scroll_state_apply_async_detections(
             m.grace_left = st->cfg.grace_frames;
             if (n_merged < SCROLL_MAX_EXPLICIT_BOXES) merged[n_merged++] = m;
         } else {
-            /* Hysteresis grace: keep unconfirmed active box alive for grace_frames checks */
-            if (!is_full_scan) {
+            /* Immediate drop on settle / safe-gate clear, or if box is exiting viewport edge! */
+            int near_exit = (old_b.y1 < edge_top || old_b.y2 > edge_bot) ? 1 : 0;
+            if (is_settle_or_clear || (n_new == 0u && near_exit)) {
+                /* Drop immediately -> zero phantom blurs at rest or exiting screen! */
+            } else if (!is_full_scan) {
                 if (n_merged < SCROLL_MAX_EXPLICIT_BOXES) merged[n_merged++] = old_b;
             } else if (old_b.grace_left > 1) {
                 old_b.grace_left--;
@@ -1333,7 +1409,7 @@ int32_t scroll_state_apply_async_detections(
     st->explicit_count = n_merged;
 
     /* Replace shields only when a shield pass ran (preserve translated shields on fast-scroll skip!) */
-    if (new_shields != NULL || new_shield_count > 0u || is_full_scan == 1) {
+    if (new_shields != NULL || new_shield_count > 0u || is_full_scan == 1 || is_full_scan == 3) {
         uint32_t n_sh = 0u;
         uint32_t cap_sh = (new_shield_count > SCROLL_MAX_SHIELD_BOXES)
             ? SCROLL_MAX_SHIELD_BOXES : new_shield_count;
