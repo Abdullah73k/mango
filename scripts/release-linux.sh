@@ -70,14 +70,14 @@ else
   [ -x "$BUILT_BIN" ] || { echo "error: missing built binary at $BUILT_BIN" >&2; exit 1; }
 fi
 
-# Locate libonnxruntime.so* to bundle alongside the binary so end users need zero extra installs
-ORT_LIBS=()
+# Locate bundled shared libraries (libonnxruntime.so* + libwgpu_native.so*) so end users need zero extra installs
+BUNDLED_LIBS=()
 for libdir in "${MANGO_ORT_LIB_DIR:-}" /usr/local/lib /usr/lib /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu; do
   [ -n "$libdir" ] && [ -d "$libdir" ] || continue
   while IFS= read -r -d '' f; do
-    ORT_LIBS+=("$f")
-  done < <(find "$libdir" -maxdepth 1 \( -type f -o -type l \) -name 'libonnxruntime.so*' -print0 2>/dev/null)
-  [ "${#ORT_LIBS[@]}" -gt 0 ] && break
+    BUNDLED_LIBS+=("$f")
+  done < <(find "$libdir" -maxdepth 1 \( -type f -o -type l \) \( -name 'libonnxruntime.so*' -o -name 'libwgpu_native.so*' \) -print0 2>/dev/null)
+  [ "${#BUNDLED_LIBS[@]}" -gt 0 ] && break
 done
 
 # 1. Build portable .tar.gz bundle
@@ -93,8 +93,8 @@ mkdir -p \
 cp "$BUILT_BIN" "$TAR_ROOT/bin/$EXEC_NAME"
 chmod 0755 "$TAR_ROOT/bin/$EXEC_NAME"
 
-if [ "${#ORT_LIBS[@]}" -gt 0 ]; then
-  cp -a "${ORT_LIBS[@]}" "$TAR_ROOT/lib/"
+if [ "${#BUNDLED_LIBS[@]}" -gt 0 ]; then
+  cp -a "${BUNDLED_LIBS[@]}" "$TAR_ROOT/lib/"
 fi
 
 if command -v patchelf >/dev/null 2>&1; then
@@ -120,8 +120,8 @@ mkdir -p \
   "$HOME/.config/systemd/user"
 cp "$HERE/bin/mango" "$PREFIX/bin/mango"
 chmod 0755 "$PREFIX/bin/mango"
-if compgen -G "$HERE/lib/libonnxruntime.so*" >/dev/null; then
-  cp -a "$HERE/lib/"libonnxruntime.so* "$PREFIX/lib/mango/"
+if compgen -G "$HERE/lib/*.so*" >/dev/null; then
+  cp -a "$HERE/lib/"*.so* "$PREFIX/lib/mango/"
   if command -v patchelf >/dev/null 2>&1; then
     patchelf --set-rpath '$ORIGIN/../lib/mango' "$PREFIX/bin/mango"
   fi
@@ -158,8 +158,8 @@ if command -v dpkg-deb >/dev/null 2>&1; then
   cp "$BUILT_BIN" "$DEB_ROOT/usr/bin/$EXEC_NAME"
   chmod 0755 "$DEB_ROOT/usr/bin/$EXEC_NAME"
 
-  if [ "${#ORT_LIBS[@]}" -gt 0 ]; then
-    cp -a "${ORT_LIBS[@]}" "$DEB_ROOT/usr/lib/mango/"
+  if [ "${#BUNDLED_LIBS[@]}" -gt 0 ]; then
+    cp -a "${BUNDLED_LIBS[@]}" "$DEB_ROOT/usr/lib/mango/"
   fi
 
   if command -v patchelf >/dev/null 2>&1; then
