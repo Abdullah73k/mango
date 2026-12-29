@@ -139,6 +139,29 @@ int32_t shield_install_app_hooks(void);
 /* Legacy no-op retained so ui_app.blood's shutdown defer stays link-compatible. */
 void shield_overlay_shutdown(void);
 
+/* ---- 4. Native File Reveal, Image Picker/Save Dialogs & PNG Clipboard ---- */
+
+/* Reveals path in Finder / Explorer / file manager. Returns 0 on success, <0 on error/unsupported. */
+int32_t shield_reveal_file(const char *path);
+
+/* Opens a native single-image open dialog (png/jpg/jpeg/webp).
+ * Writes UTF-8 path into buf and returns byte length (>0), 0 if cancelled, <0 on error/unsupported. */
+int64_t shield_pick_image_file(const char *title, char *buf, uint64_t cap);
+
+/* Opens a native save dialog (png/jpg/jpeg) pre-filled with default_name.
+ * Writes UTF-8 path into buf and returns byte length (>0), 0 if cancelled, <0 on error/unsupported. */
+int64_t shield_save_image_file(const char *title, const char *default_name, char *buf, uint64_t cap);
+
+/* Returns byte size of PNG data currently on the OS clipboard (0 if none / unsupported). */
+uint64_t shield_clipboard_png_size(void);
+
+/* Reads PNG bytes from the OS clipboard into buf (up to cap bytes).
+ * Returns byte length written (>0), 0 if no image on clipboard, <0 on error/unsupported. */
+int64_t shield_clipboard_read_png(uint8_t *buf, uint64_t cap);
+
+/* Writes PNG bytes to the OS clipboard. Returns 0 on success, <0 on error/unsupported. */
+int32_t shield_clipboard_write_png(const uint8_t *data, uint64_t len);
+
 #ifdef __cplusplus
 }
 #endif

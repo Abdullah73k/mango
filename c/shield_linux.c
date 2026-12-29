@@ -624,3 +624,37 @@ int32_t shield_install_app_hooks(void) {
 
 void shield_overlay_shutdown(void) {
 }
+
+int32_t shield_reveal_file(const char *path) {
+    (void)path;
+    return -5;
+}
+
+int64_t shield_pick_image_file(const char *title, char *buf, uint64_t cap) {
+    (void)title;
+    if (buf && cap > 0u) buf[0] = '\0';
+    return -5;
+}
+
+int64_t shield_save_image_file(const char *title, const char *default_name, char *buf, uint64_t cap) {
+    (void)title;
+    (void)default_name;
+    if (buf && cap > 0u) buf[0] = '\0';
+    return -5;
+}
+
+uint64_t shield_clipboard_png_size(void) {
+    return 0u;
+}
+
+int64_t shield_clipboard_read_png(uint8_t *buf, uint64_t cap) {
+    (void)buf;
+    (void)cap;
+    return -5;
+}
+
+int32_t shield_clipboard_write_png(const uint8_t *data, uint64_t len) {
+    (void)data;
+    (void)len;
+    return -5;
+}

@@ -14,7 +14,6 @@ Package {
         Dep { name: "image", source: .Blood }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
-        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }
         Dep { name: "motion", source: .Blood }
     ]
@@ -39,6 +38,7 @@ Package {
                 "Accelerate",
                 "CoreImage",
                 "QuartzCore",
+                "UniformTypeIdentifiers",
                 "Foundation"
             ]
             ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"]
@@ -52,7 +52,7 @@ Package {
         windows: Link {
             c_sources: ["c/shield_windows.c", "c/mango_engine_windows.c", "c/updater_windows.c"]
             c_flags: ["-std=c17", "-O2", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-D_CRT_SECURE_NO_WARNINGS", "-Ivendor/onnxruntime/include"]
-            libs: ["onnxruntime", "user32", "advapi32"]
+            libs: ["onnxruntime", "user32", "advapi32", "comdlg32", "shell32"]
             ld_flags: ["-Lvendor/onnxruntime/lib"]
         }
     }

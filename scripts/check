@@ -31,7 +31,7 @@ elif [ "$(uname -s)" = "Linux" ]; then
     CC_BIN="${BLOOD_CC:-clang}"
     for f in c/shield_linux.c c/mango_engine_linux.c c/updater_linux.c c/ort_shim.c c/fast_prep.c c/scroll_tracker.c; do
         echo "    $CC_BIN -fsyntax-only $f"
-        "$CC_BIN" -fsyntax-only -Wall -Wextra -Werror -std=c17 -Ic -I/usr/local/include "$f"
+        "$CC_BIN" -fsyntax-only -Wall -Wextra -Werror -std=c17 -D_GNU_SOURCE -Ic -I/usr/local/include "$f"
     done
 else
     echo "    skipped (unsupported host)"

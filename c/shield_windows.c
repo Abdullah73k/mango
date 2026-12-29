@@ -16,6 +16,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <commdlg.h>
+#include <shellapi.h>
 
 #include <stdatomic.h>
 #include <stdint.h>
@@ -324,4 +326,128 @@ int32_t shield_install_app_hooks(void) {
 }
 
 void shield_overlay_shutdown(void) {
+}
+
+/* ---- 4. Native Windows File Reveal, Open/Save Dialogs & PNG Clipboard ---- */
+
+int32_t shield_reveal_file(const char *path) {
+    if (!path || path[0] == '\0') return -1;
+    wchar_t path_w[MAX_PATH * 2];
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, path_w, MAX_PATH * 2) <= 0) return -1;
+    wchar_t args_w[MAX_PATH * 2 + 16];
+    if (_snwprintf(args_w, MAX_PATH * 2 + 16, L"/select,\"%s\"", path_w) <= 0) return -1;
+    HINSTANCE res = ShellExecuteW(NULL, L"open", L"explorer.exe", args_w, NULL, SW_SHOWNORMAL);
+    return ((intptr_t)res > 32) ? 0 : -2;
+}
+
+int64_t shield_pick_image_file(const char *title, char *buf, uint64_t cap) {
+    if (buf && cap > 0u) buf[0] = '\0';
+    if (!buf || cap == 0u) return -1;
+    wchar_t file_w[4096];
+    file_w[0] = L'\0';
+    wchar_t title_w[256];
+    title_w[0] = L'\0';
+    if (title && title[0] != '\0') {
+        MultiByteToWideChar(CP_UTF8, 0, title, -1, title_w, 256);
+    }
+
+    OPENFILENAMEW ofn;
+    memset(&ofn, 0, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.lpstrFilter = L"Images (*.png;*.jpg;*.jpeg;*.webp)\0*.png;*.jpg;*.jpeg;*.webp\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = file_w;
+    ofn.nMaxFile = 4096;
+    ofn.lpstrTitle = (title_w[0] != L'\0') ? title_w : L"Choose Manga Page";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) return 0;
+    return (int64_t)shield_wide_to_utf8(file_w, buf, cap);
+}
+
+int64_t shield_save_image_file(const char *title, const char *default_name, char *buf, uint64_t cap) {
+    if (buf && cap > 0u) buf[0] = '\0';
+    if (!buf || cap == 0u) return -1;
+    wchar_t file_w[4096];
+    file_w[0] = L'\0';
+    if (default_name && default_name[0] != '\0') {
+        MultiByteToWideChar(CP_UTF8, 0, default_name, -1, file_w, 4096);
+    }
+    wchar_t title_w[256];
+    title_w[0] = L'\0';
+    if (title && title[0] != '\0') {
+        MultiByteToWideChar(CP_UTF8, 0, title, -1, title_w, 256);
+    }
+
+    OPENFILENAMEW ofn;
+    memset(&ofn, 0, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.lpstrFilter = L"PNG Image (*.png)\0*.png\0JPEG Image (*.jpg;*.jpeg)\0*.jpg;*.jpeg\0";
+    ofn.lpstrDefExt = L"png";
+    ofn.lpstrFile = file_w;
+    ofn.nMaxFile = 4096;
+    ofn.lpstrTitle = (title_w[0] != L'\0') ? title_w : L"Export Protected Page";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
+    if (!GetSaveFileNameW(&ofn)) return 0;
+    return (int64_t)shield_wide_to_utf8(file_w, buf, cap);
+}
+
+uint64_t shield_clipboard_png_size(void) {
+    UINT fmt = RegisterClipboardFormatW(L"PNG");
+    if (!fmt || !OpenClipboard(NULL)) return 0u;
+    uint64_t sz = 0u;
+    HANDLE h = GetClipboardData(fmt);
+    if (h) {
+        sz = (uint64_t)GlobalSize(h);
+    }
+    CloseClipboard();
+    return sz;
+}
+
+int64_t shield_clipboard_read_png(uint8_t *buf, uint64_t cap) {
+    if (!buf || cap == 0u) return -1;
+    UINT fmt = RegisterClipboardFormatW(L"PNG");
+    if (!fmt || !OpenClipboard(NULL)) return 0;
+    int64_t out = 0;
+    HANDLE h = GetClipboardData(fmt);
+    if (h) {
+        SIZE_T sz = GlobalSize(h);
+        if (sz > 0u && (uint64_t)sz <= cap) {
+            void *p = GlobalLock(h);
+            if (p) {
+                memcpy(buf, p, sz);
+                GlobalUnlock(h);
+                out = (int64_t)sz;
+            }
+        } else if (sz > 0u) {
+            out = -2;
+        }
+    }
+    CloseClipboard();
+    return out;
+}
+
+int32_t shield_clipboard_write_png(const uint8_t *data, uint64_t len) {
+    if (!data || len == 0u) return -1;
+    UINT fmt = RegisterClipboardFormatW(L"PNG");
+    if (!fmt || !OpenClipboard(NULL)) return -2;
+    EmptyClipboard();
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, (SIZE_T)len);
+    if (!mem) {
+        CloseClipboard();
+        return -3;
+    }
+    void *dst = GlobalLock(mem);
+    if (!dst) {
+        GlobalFree(mem);
+        CloseClipboard();
+        return -3;
+    }
+    memcpy(dst, data, (SIZE_T)len);
+    GlobalUnlock(mem);
+    if (!SetClipboardData(fmt, mem)) {
+        GlobalFree(mem);
+        CloseClipboard();
+        return -4;
+    }
+    CloseClipboard();
+    return 0;
 }

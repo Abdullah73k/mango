@@ -703,14 +703,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
 
     // Parse CLI BEFORE touching GUI/Metal/locks.
     if args.len() == 0 || args[0] == "app" || args[0].starts_with("-psn_") {
-        provide { mango.OrtSys, mango.ShieldSys, mango.EngineSys, mango.UpdaterSys, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+        provide { mango.OrtSys, mango.ShieldSys, mango.EngineSys, mango.UpdaterSys, ui.WindowHost } {
             return run_desktop_app()
         }
     }
 
     if args[0] == "qa-render" {
         let out_dir = if args.len() >= 2 { args[1].clone() } else { "ui_qa" }
-        provide { mango.OrtSys, mango.ShieldSys, mango.EngineSys, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+        provide { mango.OrtSys, mango.ShieldSys, mango.EngineSys, ui.WindowHost } {
             return run_ui_qa_render(out_dir)
         }
     }

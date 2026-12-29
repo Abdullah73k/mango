@@ -30,6 +30,12 @@ pub extern service ShieldSys {
     fn activate_app() -> () = "shield_activate_app";
     fn install_app_hooks() -> i32 = "shield_install_app_hooks";
     fn overlay_shutdown() -> () = "shield_overlay_shutdown";
+    fn reveal_file(path: std.ffi.CStr) -> i32 = "shield_reveal_file";
+    fn pick_image_file(title: std.ffi.CStr, @ptr mut buf: [u8], cap: u64) -> i64 = "shield_pick_image_file";
+    fn save_image_file(title: std.ffi.CStr, default_name: std.ffi.CStr, @ptr mut buf: [u8], cap: u64) -> i64 = "shield_save_image_file";
+    fn clipboard_png_size() -> u64 = "shield_clipboard_png_size";
+    fn clipboard_read_png(@ptr mut buf: [u8], cap: u64) -> i64 = "shield_clipboard_read_png";
+    fn clipboard_write_png(@ptr data: [u8], len: u64) -> i32 = "shield_clipboard_write_png";
 }
 
 /// Mango v0.3 High-Performance Background Shield Engine (`c/mango_engine_macos.m` / `c/mango_engine_linux.c`):
@@ -180,6 +186,70 @@ pub fn shield_ipc_call(cmd: str) -> (i32, str) needs { ShieldSys } {
         }
         (rc, move body)
     }
+}
+
+pub fn shield_reveal_in_explorer(path: str) -> bool needs { ShieldSys } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => return false
+        }
+        ShieldSys.reveal_file(cpath) == 0i32
+    }
+}
+
+pub fn shield_pick_image(title: str) -> Option<str> needs { ShieldSys } {
+    provide { std.mem.Arena } {
+        let ctitle = std.ffi.CStr.from_str(title) catch {
+            std.Malformed { .. } => return .None
+        }
+        let buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+        let cap = buf.len()
+        let n = ShieldSys.pick_image_file(ctitle, mut buf.view_of_mut(), cap)
+        if n <= 0i64 { return .None }
+        let u = n.to_u64()
+        let s = std.text.from_utf8_slice(buf.view_of()[0..u]) catch {
+            std.Malformed { .. } => return .None
+        }
+        .Some(move s)
+    }
+}
+
+pub fn shield_save_image(title: str, default_name: str) -> Option<str> needs { ShieldSys } {
+    provide { std.mem.Arena } {
+        let ctitle = std.ffi.CStr.from_str(title) catch {
+            std.Malformed { .. } => return .None
+        }
+        let cdef = std.ffi.CStr.from_str(default_name) catch {
+            std.Malformed { .. } => return .None
+        }
+        let buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+        let cap = buf.len()
+        let n = ShieldSys.save_image_file(ctitle, cdef, mut buf.view_of_mut(), cap)
+        if n <= 0i64 { return .None }
+        let u = n.to_u64()
+        let s = std.text.from_utf8_slice(buf.view_of()[0..u]) catch {
+            std.Malformed { .. } => return .None
+        }
+        .Some(move s)
+    }
+}
+
+pub fn shield_read_clipboard_png() -> Option<Vec<u8>> needs { ShieldSys } {
+    let sz = ShieldSys.clipboard_png_size()
+    if sz == 0u64 || sz > 64_000_000u64 { return .None }
+    let buf: Vec<u8> = Vec.filled(sz, 0u8)
+    let n = ShieldSys.clipboard_read_png(mut buf.view_of_mut(), sz)
+    if n <= 0i64 { return .None }
+    let u = n.to_u64()
+    if u < sz {
+        return .Some(buf.slice(0u64, u))
+    }
+    .Some(move buf)
+}
+
+pub fn shield_write_clipboard_png(data: [u8]) -> bool needs { ShieldSys } {
+    if data.len() == 0u64 { return false }
+    ShieldSys.clipboard_write_png(data, data.len()) == 0i32
 }
 
 pub fn mango_start_engine(models_dir: str, compute_mode: i32, threads: i32) -> i32 needs { EngineSys } {

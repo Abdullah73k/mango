@@ -675,7 +675,7 @@ priv fn refresh_telemetry_and_tray(
 }
 
 /// Launch the native cross-platform Blood desktop application (`Mango.app`).
-pub fn run_desktop_app() -> u8 needs { OrtSys, ShieldSys, EngineSys, UpdaterSys, ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+pub fn run_desktop_app() -> u8 needs { OrtSys, ShieldSys, EngineSys, UpdaterSys, ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     // Single-instance guard: if Mango is already running, focus it and exit 0.
     let lock_rc = ShieldSys.acquire_instance_lock()
     if lock_rc == 1i32 {
@@ -933,43 +933,28 @@ pub fn run_desktop_app() -> u8 needs { OrtSys, ShieldSys, EngineSys, UpdaterSys,
                     e => std.sys.Stdio.eprintln("mango: initial config write failed: $e")
                 }
             }
-            ui.desktop.reveal_file(cp) catch {
-                e => set_toast(mut s, "Couldn't open Finder: $e")
+            if !shield_reveal_in_explorer(cp) {
+                set_toast(mut s, "Couldn't open file manager")
             }
         }
         if s.pending_reveal_export {
             s.pending_reveal_export = false
             if !s.last_export_path.is_empty() {
-                ui.desktop.reveal_file(s.last_export_path) catch {
-                    e => set_toast(mut s, "Couldn't open Finder: $e")
+                if !shield_reveal_in_explorer(s.last_export_path) {
+                    set_toast(mut s, "Couldn't open file manager")
                 }
             }
         }
         if s.pending_lab_pick {
             s.pending_lab_pick = false
-            let opts = ui.desktop.OpenFileOptions {
-                title: .Some("Choose Manga Page"),
-                prompt: .Some("Open"),
-                allowed_extensions: ["png", "jpg", "jpeg", "webp"]
-            }
-            let picked = ui.desktop.open_files(opts) catch {
-                e => { s.lab_status = "File picker failed: $e"; .None }
-            }
-            if picked is .Some(files) {
-                if files.len() > 0u64 {
-                    run_lab_on_path(mut r, mut s, files[0])
-                    r.invalidate(WinId.Main)
-                }
+            if shield_pick_image("Choose Manga Page") is .Some(file) {
+                run_lab_on_path(mut r, mut s, file)
+                r.invalidate(WinId.Main)
             }
         }
         if s.pending_lab_paste {
             s.pending_lab_paste = false
-            let clip = ui.desktop.clipboard_read_png() catch {
-                e => {
-                    std.sys.Stdio.eprintln("mango: clipboard read failed: $e")
-                    .None
-                }
-            }
+            let clip = shield_read_clipboard_png()
             if clip is .Some(png_bytes) {
                 let t0 = std.perf.now_ns()
                 let dec = image.decode(png_bytes.view_of(), image.Caps.default()) catch {
@@ -999,13 +984,7 @@ pub fn run_desktop_app() -> u8 needs { OrtSys, ShieldSys, EngineSys, UpdaterSys,
                     }
                 }
                 if png.len() > 0u64 {
-                    let copied = true
-                    ui.desktop.clipboard_write_png(png.view_of()) catch {
-                        e => {
-                            copied = false
-                            std.sys.Stdio.eprintln("mango: clipboard write failed: $e")
-                        }
-                    }
+                    let copied = shield_write_clipboard_png(png.view_of())
                     set_toast(mut s, if copied { "Copied image" } else { "Couldn't copy image" })
                 }
             }
@@ -1027,16 +1006,7 @@ pub fn run_desktop_app() -> u8 needs { OrtSys, ShieldSys, EngineSys, UpdaterSys,
         if s.pending_lab_export {
             s.pending_lab_export = false
             if s.lab_blur_img is .Some(ref_img) {
-                let opts = ui.desktop.SaveFileOptions {
-                    title: .Some("Export Protected Page"),
-                    prompt: .Some("Export"),
-                    default_name: .Some("mango_protected.png"),
-                    allowed_extensions: ["png", "jpg", "jpeg"]
-                }
-                let save_to = ui.desktop.save_file(opts) catch {
-                    e => { s.lab_status = "Save dialog failed: $e"; .None }
-                }
-                if save_to is .Some(dst) {
+                if shield_save_image("Export Protected Page", "mango_protected.png") is .Some(dst) {
                     let enc_ok = if dst.ends_with(".jpg") || dst.ends_with(".jpeg") {
                         image.jpeg_encode(ref_img, s.config.blur.jpeg_quality) catch {
                             e => { s.lab_status = "Export encode failed: $e"; [] }

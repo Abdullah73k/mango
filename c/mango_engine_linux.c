@@ -12,6 +12,10 @@
  *   - Active App:    zwlr_foreign_toplevel_manager_v1 / _NET_ACTIVE_WINDOW WM_CLASS
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "mango_engine.h"
 #include "mango_pipeline_internal.h"
 

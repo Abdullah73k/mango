@@ -19,6 +19,7 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/runtime.h>
 
 #include <crt_externs.h>
@@ -1462,4 +1463,144 @@ int32_t shield_install_app_hooks(void) {
 
 void shield_overlay_shutdown(void) {
     /* Legacy no-op: live overlay is owned by mango_engine_macos.m */
+}
+
+/* ---- 4. Native macOS File Reveal, Open/Save Panels & PNG Clipboard ---- */
+
+int32_t shield_reveal_file(const char *path) {
+    if (!path || path[0] == '\0') return -1;
+    __block int32_t rc = -1;
+    NSString *nsPath = [NSString stringWithUTF8String:path];
+    if (!nsPath) return -1;
+    shield_run_main_sync(^{
+        @autoreleasepool {
+            NSURL *url = [NSURL fileURLWithPath:nsPath];
+            if (url) {
+                [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[url]];
+                rc = 0;
+            }
+        }
+    });
+    return rc;
+}
+
+int64_t shield_pick_image_file(const char *title, char *buf, uint64_t cap) {
+    if (buf && cap > 0u) buf[0] = '\0';
+    if (!buf || cap == 0u) return -1;
+    NSString *nsTitle = (title && title[0] != '\0') ? [NSString stringWithUTF8String:title] : @"Choose Manga Page";
+    __block int64_t out_len = 0;
+    shield_run_main_sync(^{
+        @autoreleasepool {
+            NSOpenPanel *panel = [NSOpenPanel openPanel];
+            panel.canChooseFiles = YES;
+            panel.canChooseDirectories = NO;
+            panel.allowsMultipleSelection = NO;
+            if (nsTitle) panel.title = nsTitle;
+            panel.prompt = @"Open";
+            NSMutableArray<UTType *> *types = [NSMutableArray array];
+            for (NSString *ext in @[@"png", @"jpg", @"jpeg", @"webp"]) {
+                UTType *t = [UTType typeWithFilenameExtension:ext];
+                if (t) [types addObject:t];
+            }
+            if (types.count > 0u) {
+                panel.allowedContentTypes = types;
+            }
+            if ([panel runModal] == NSModalResponseOK && panel.URL) {
+                out_len = (int64_t)shield_copy_nsstring_utf8(panel.URL.path, buf, cap);
+            }
+        }
+    });
+    return out_len;
+}
+
+int64_t shield_save_image_file(const char *title, const char *default_name, char *buf, uint64_t cap) {
+    if (buf && cap > 0u) buf[0] = '\0';
+    if (!buf || cap == 0u) return -1;
+    NSString *nsTitle = (title && title[0] != '\0') ? [NSString stringWithUTF8String:title] : @"Export Protected Page";
+    NSString *nsDefault = (default_name && default_name[0] != '\0') ? [NSString stringWithUTF8String:default_name] : @"mango_protected.png";
+    __block int64_t out_len = 0;
+    shield_run_main_sync(^{
+        @autoreleasepool {
+            NSSavePanel *panel = [NSSavePanel savePanel];
+            if (nsTitle) panel.title = nsTitle;
+            if (nsDefault) panel.nameFieldStringValue = nsDefault;
+            panel.prompt = @"Export";
+            NSMutableArray<UTType *> *types = [NSMutableArray array];
+            for (NSString *ext in @[@"png", @"jpg", @"jpeg"]) {
+                UTType *t = [UTType typeWithFilenameExtension:ext];
+                if (t) [types addObject:t];
+            }
+            if (types.count > 0u) {
+                panel.allowedContentTypes = types;
+            }
+            if ([panel runModal] == NSModalResponseOK && panel.URL) {
+                out_len = (int64_t)shield_copy_nsstring_utf8(panel.URL.path, buf, cap);
+            }
+        }
+    });
+    return out_len;
+}
+
+static NSData *shield_pasteboard_png_data(void) {
+    NSPasteboard *pb = [NSPasteboard generalPasteboard];
+    NSData *png = [pb dataForType:NSPasteboardTypePNG];
+    if (png && png.length > 0u) return png;
+    NSData *tiff = [pb dataForType:NSPasteboardTypeTIFF];
+    if (tiff && tiff.length > 0u) {
+        NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiff];
+        if (rep) {
+            NSData *conv = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+            if (conv && conv.length > 0u) return conv;
+        }
+    }
+    return nil;
+}
+
+uint64_t shield_clipboard_png_size(void) {
+    __block uint64_t sz = 0u;
+    shield_run_main_sync(^{
+        @autoreleasepool {
+            NSData *png = shield_pasteboard_png_data();
+            if (png) sz = (uint64_t)png.length;
+        }
+    });
+    return sz;
+}
+
+int64_t shield_clipboard_read_png(uint8_t *buf, uint64_t cap) {
+    if (!buf || cap == 0u) return -1;
+    __block int64_t n = 0;
+    shield_run_main_sync(^{
+        @autoreleasepool {
+            NSData *png = shield_pasteboard_png_data();
+            if (!png || png.length == 0u) {
+                n = 0;
+                return;
+            }
+            if ((uint64_t)png.length > cap) {
+                n = -2;
+                return;
+            }
+            memcpy(buf, png.bytes, png.length);
+            n = (int64_t)png.length;
+        }
+    });
+    return n;
+}
+
+int32_t shield_clipboard_write_png(const uint8_t *data, uint64_t len) {
+    if (!data || len == 0u) return -1;
+    NSData *nsData = [NSData dataWithBytes:data length:(NSUInteger)len];
+    if (!nsData) return -1;
+    __block int32_t rc = -1;
+    shield_run_main_sync(^{
+        @autoreleasepool {
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            [pb clearContents];
+            if ([pb setData:nsData forType:NSPasteboardTypePNG]) {
+                rc = 0;
+            }
+        }
+    });
+    return rc;
 }
