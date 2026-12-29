@@ -39,15 +39,15 @@ if (-not (Test-Path $BuiltExe)) {
     throw "Missing built executable: $BuiltExe"
 }
 
-$OrtDll = Join-Path $Root "vendor\onnxruntime\lib\onnxruntime.dll"
-if (-not (Test-Path $OrtDll)) {
-    throw "Missing $OrtDll (download onnxruntime-win-x64 into vendor\onnxruntime first)"
-}
-
 $StageDir = Join-Path $DistDir "windows-stage"
 if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
 New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "resources\icons") | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "scripts") | Out-Null
+
+$OrtDll = Join-Path $Root "vendor\onnxruntime\lib\onnxruntime.dll"
+if (-not (Test-Path $OrtDll)) {
+    throw "Missing $OrtDll (download onnxruntime-win-x64 into vendor\onnxruntime first)"
+}
 
 Copy-Item $BuiltExe (Join-Path $StageDir "mango.exe")
 Copy-Item $OrtDll (Join-Path $StageDir "onnxruntime.dll")
@@ -61,6 +61,10 @@ if (Test-Path $LogoPng) {
 }
 Copy-Item (Join-Path $Root "scripts\fetch_models.ps1") (Join-Path $StageDir "scripts\fetch_models.ps1")
 
+Write-Host "==> Smoke-testing staged mango.exe --version..."
+& (Join-Path $StageDir "mango.exe") --version
+if ($LASTEXITCODE -ne 0) { throw "mango.exe --version failed with exit code $LASTEXITCODE" }
+
 $ZipName = "Mango-$Version-windows-x86_64.zip"
 $ZipOut = Join-Path $OutDir $ZipName
 if (Test-Path $ZipOut) { Remove-Item -Force $ZipOut }
@@ -71,17 +75,20 @@ Compress-Archive -Path (Join-Path $StageDir "*") -DestinationPath $ZipOut -Compr
 $Artifacts = @($ZipName)
 
 # Build Inno Setup installer when iscc is available (preinstalled on GitHub Actions windows-latest)
-$Iscc = Get-Command iscc -ErrorAction SilentlyContinue
-if (-not $Iscc) {
+$IsccPath = $null
+$IsccCmd = Get-Command iscc -ErrorAction SilentlyContinue
+if ($IsccCmd) {
+    $IsccPath = $IsccCmd.Source
+} else {
     $DefaultIscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-    if (Test-Path $DefaultIscc) { $Iscc = Get-Item $DefaultIscc }
+    if (Test-Path $DefaultIscc) { $IsccPath = $DefaultIscc }
 }
 
-if ($Iscc) {
+if ($IsccPath) {
     $IssPath = Join-Path $Root "packaging\windows\mango.iss"
     $IconFile = Join-Path $Root "assets\AppIcon.ico"
     Write-Host "==> Creating Mango-$Version-windows-x86_64-setup.exe..."
-    & $Iscc.FullName `
+    & $IsccPath `
         "/DAppVersion=$Version" `
         "/DStageDir=$StageDir" `
         "/DOutputDir=$OutDir" `

@@ -25,7 +25,7 @@ Grab the installer for your OS from the [**Releases**](https://github.com/Abdull
 | --- | --- | --- |
 | **macOS** (Apple Silicon, macOS 15+) | `Mango-0.3.0-macos-arm64.dmg` | Full live screen shield, GPU blur, menu bar app, auto-updates, CLI |
 | **Linux** (`x86_64` & `arm64`) | `Mango-0.3.0-linux-<arch>.deb` or `.tar.gz` | Native GPU desktop app, CLI, offline page & chapter blur *(live screen overlay in progress)* |
-| **Windows** (`x86_64`) | `Mango-0.3.0-windows-x86_64-setup.exe` or `.zip` | Native CLI & offline page/chapter blur *(desktop window pending upstream Blood Windows UI support)* |
+| **Windows** (`x86_64`) | `Mango-0.3.0-windows-x86_64-setup.exe` or `.zip` | Native GPU desktop app, CLI, offline page & chapter blur *(live screen overlay in progress)* |
 
 ### macOS
 1. Open `Mango-0.3.0-macos-arm64.dmg` and drag **Mango** into **Applications**.
@@ -55,11 +55,7 @@ Grab the installer for your OS from the [**Releases**](https://github.com/Abdull
    ```powershell
    powershell -File scripts\fetch_models.ps1
    ```
-3. Blur a manga page or whole chapter from PowerShell:
-   ```powershell
-   mango blur page.webp blurred.jpg
-   mango scan .\chapter --out .\blurred
-   ```
+3. Launch **Mango** from the Start Menu (or run `mango blur` / `mango scan` in PowerShell).
 
 ## Download AI Models (One-Time Setup)
 

@@ -34,13 +34,18 @@ ArchitecturesInstallIn64BitMode=x64compatible
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "addtopath"; Description: "Add Mango to PATH (recommended for terminal use)"; GroupDescription: "Additional tasks:"
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "addtopath"; Description: "Add Mango to PATH (for terminal commands)"; GroupDescription: "Additional tasks:"
 
 [Files]
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\Mango CLI"; Filename: "powershell.exe"; Parameters: "-NoExit -Command ""$env:PATH = '{app};' + $env:PATH; mango --help"""; IconFilename: "{app}\mango.exe"
+Name: "{autoprograms}\Mango"; Filename: "{app}\mango.exe"
+Name: "{autodesktop}\Mango"; Filename: "{app}\mango.exe"; Tasks: desktopicon
+
+[Run]
+Filename: "{app}\mango.exe"; Description: "{cm:LaunchProgram,Mango}"; Flags: nowait postinstall skipifsilent
 
 [Registry]
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Tasks: addtopath; Check: NeedsAddPath(ExpandConstant('{app}'))
