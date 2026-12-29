@@ -28,7 +28,7 @@ if (-not $SkipBuild) {
     Write-Host "==> Building release binary (Mango $Version windows-x86_64)..."
     Push-Location $Root
     try {
-        & blood build --release -o $BuiltExe
+        & blood build mango.cli.main --release -o $BuiltExe
         if ($LASTEXITCODE -ne 0) { throw "blood build failed with exit code $LASTEXITCODE" }
     } finally {
         Pop-Location

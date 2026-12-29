@@ -639,16 +639,11 @@ priv fn cmd_scan(args: Vec<str>, cfg: BlurConfig, models_dir: str, compute_mode:
     0
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let args = std.os.args()
-
-    // Parse CLI BEFORE touching GUI/Metal/locks.
-    if args.len() == 0 || args[0] == "app" || args[0].starts_with("-psn_") {
-        provide { mango.OrtSys, mango.ShieldSys, mango.EngineSys, mango.UpdaterSys, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
-            return run_desktop_app()
-        }
+pub fn run_non_gui_cli(args: Vec<str>) -> u8 needs { mango.OrtSys, mango.ShieldSys, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.len() == 0 {
+        print_usage() catch { e => std.sys.Stdio.eprintln("stdout error: $e") }
+        return 0
     }
-
     let cmd = args[0].clone()
     if cmd == "help" || cmd == "--help" || cmd == "-h" {
         print_usage() catch { e => std.sys.Stdio.eprintln("stdout error: $e") }
@@ -659,36 +654,20 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         return 0
     }
     if cmd == "--probe-screen-access" {
-        provide { mango.ShieldSys } {
-            let code = ShieldSys.probe_screen_access_cli()
-            return (code & 0xFFi32).to_u8()
-        }
+        let code = ShieldSys.probe_screen_access_cli()
+        return (code & 0xFFi32).to_u8()
     }
     if cmd == "status" {
-        provide { mango.ShieldSys } {
-            return cmd_status(args)
-        }
+        return cmd_status(args)
     }
     if cmd == "doctor" {
-        provide { mango.ShieldSys } {
-            return cmd_doctor(args)
-        }
+        return cmd_doctor(args)
     }
     if cmd == "open" || cmd == "hide" || cmd == "toggle" || cmd == "resume" || cmd == "quit" {
-        provide { mango.ShieldSys } {
-            return cmd_ipc_simple(cmd)
-        }
+        return cmd_ipc_simple(cmd)
     }
     if cmd == "pause" {
-        provide { mango.ShieldSys } {
-            return cmd_pause(args)
-        }
-    }
-    if cmd == "qa-render" {
-        let out_dir = if args.len() >= 2 { args[1].clone() } else { "ui_qa" }
-        provide { mango.OrtSys, mango.ShieldSys, mango.EngineSys, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
-            return run_ui_qa_render(out_dir)
-        }
+        return cmd_pause(args)
     }
 
     let models_dir = parse_opt_str(args, "--models", default_models_dir())
@@ -709,16 +688,34 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     }
 
     if cmd == "blur" {
-        provide { mango.OrtSys } {
-            cmd_blur(args, cfg, models_dir, compute_mode)
-        }
+        cmd_blur(args, cfg, models_dir, compute_mode)
     } else if cmd == "scan" {
-        provide { mango.OrtSys } {
-            cmd_scan(args, cfg, models_dir, compute_mode)
-        }
+        cmd_scan(args, cfg, models_dir, compute_mode)
     } else {
         std.sys.Stdio.eprintln("unknown command: $cmd")
         print_usage() catch { e => std.sys.Stdio.eprintln("stdout error: $e") }
         2
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+
+    // Parse CLI BEFORE touching GUI/Metal/locks.
+    if args.len() == 0 || args[0] == "app" || args[0].starts_with("-psn_") {
+        provide { mango.OrtSys, mango.ShieldSys, mango.EngineSys, mango.UpdaterSys, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+            return run_desktop_app()
+        }
+    }
+
+    if args[0] == "qa-render" {
+        let out_dir = if args.len() >= 2 { args[1].clone() } else { "ui_qa" }
+        provide { mango.OrtSys, mango.ShieldSys, mango.EngineSys, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+            return run_ui_qa_render(out_dir)
+        }
+    }
+
+    provide { mango.OrtSys, mango.ShieldSys } {
+        run_non_gui_cli(args)
     }
 }

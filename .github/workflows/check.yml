@@ -61,6 +61,8 @@ jobs:
   check-linux-x86_64:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      BLOOD_CC: clang-19
 
     steps:
       - name: Checkout repository
@@ -71,7 +73,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y \
-            clang lld unzip \
+            clang-19 lld-19 unzip \
             mesa-vulkan-drivers libvulkan1 \
             libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
             libharfbuzz-dev libfontconfig1-dev libfreetype-dev libdbus-1-dev
