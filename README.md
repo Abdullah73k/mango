@@ -5,129 +5,167 @@
 <h1 align="center">Mango</h1>
 
 <p align="center">
-  <strong>A fast, private desktop app that blurs explicit manga panels while you read — without hiding speech bubbles, faces, or the rest of the page.</strong>
+  <strong>A fast, private desktop app that automatically blurs explicit manga scenes while you read — without hiding speech bubbles, faces, or the rest of the page.</strong>
 </p>
 
 ---
 
 ## What Mango does
 
-- **Blurs only the explicit parts:** Detects bare chests and explicit body regions while protecting speech bubbles, text, character faces, and shirtless male characters so the manga stays easy to read.
-- **Follows your scrolling:** Tracks page movement in real time so blurs stay locked to the art as you scroll instead of lagging behind.
-- **Works in any app or browser:** Runs natively on your desktop — no browser extension or manga URL needed.
-- **100% local and private:** Every AI model runs directly on your machine. No screenshots or data ever leave your computer.
+- **Blurs only the explicit parts:** Covers bare chests and explicit areas while leaving speech bubbles, text, faces, and shirtless male characters clear and readable.
+- **Moves smoothly as you scroll:** Tracks your scrolling in real time so blurs stay locked to the artwork instead of lagging behind.
+- **Works in any browser or manga reader:** Runs natively on your desktop — no browser extension or links needed.
+- **100% private and offline:** Everything runs on your own computer. No screenshots or pages are ever uploaded anywhere.
 
-## Download & Install
+---
 
-Grab the installer for your OS from the [**Releases**](https://github.com/Abdullah73k/mango/releases) page:
+## Step 1: Download Mango
 
-| OS | Installer | Platform status |
+Click the download for your computer (no coding tools needed):
+
+| Computer | Direct Download | What's included |
 | --- | --- | --- |
-| **macOS** (Apple Silicon, macOS 15+) | `Mango-0.3.0-macos-arm64.dmg` | Full live screen shield, GPU blur, menu bar app, auto-updates, CLI |
-| **Linux** (`x86_64` & `arm64`) | `Mango-0.3.0-linux-<arch>.deb` or `.tar.gz` | Native GPU desktop app, CLI, offline page & chapter blur *(live screen overlay in progress)* |
-| **Windows** (`x86_64`) | `Mango-0.3.0-windows-x86_64-setup.exe` or `.zip` | Native GPU desktop app, CLI, offline page & chapter blur *(live screen overlay in progress)* |
+| **Mac** *(M1 / M2 / M3 / M4 / M5, macOS 15+)* | [**Download Mango for Mac (.dmg)**](https://github.com/Abdullah73k/mango/releases/download/v0.3.0/Mango-0.3.0-macos-arm64.dmg) | Full live screen blur, menu bar app, auto-updates, single-page & chapter blur |
+| **Windows** *(64-bit)* | [**Download Mango Installer (.exe)**](https://github.com/Abdullah73k/mango/releases/download/v0.3.0/Mango-0.3.0-windows-x86_64-setup.exe) · [Portable .zip](https://github.com/Abdullah73k/mango/releases/download/v0.3.0/Mango-0.3.0-windows-x86_64.zip) | Desktop app & single-page / chapter blur *(live screen blur coming soon)* |
+| **Linux** *(Intel/AMD 64-bit)* | [**Download .deb (Ubuntu/Debian)**](https://github.com/Abdullah73k/mango/releases/download/v0.3.0/Mango-0.3.0-linux-x86_64.deb) · [Portable .tar.gz](https://github.com/Abdullah73k/mango/releases/download/v0.3.0/Mango-0.3.0-linux-x86_64.tar.gz) | Desktop app & single-page / chapter blur *(live screen blur coming soon)* |
+| **Linux** *(ARM64)* | [**Download .deb (ARM64)**](https://github.com/Abdullah73k/mango/releases/download/v0.3.0/Mango-0.3.0-linux-arm64.deb) · [Portable .tar.gz](https://github.com/Abdullah73k/mango/releases/download/v0.3.0/Mango-0.3.0-linux-arm64.tar.gz) | Desktop app & single-page / chapter blur *(live screen blur coming soon)* |
 
-### macOS
-1. Open `Mango-0.3.0-macos-arm64.dmg` and drag **Mango** into **Applications**.
-2. Download the open-source AI models once (see below).
-3. Launch **Mango** and click **Grant Screen Access** in the **Live Shield** tab.
-4. Open any manga in your browser or reader — Mango blurs explicit areas automatically as you scroll and sits quietly in your menu bar.
+All downloads and checksums (`SHA256SUMS.txt`) are also listed on the [**v0.3.0 Releases page**](https://github.com/Abdullah73k/mango/releases/tag/v0.3.0).
+
+---
+
+## Step 2: Download the AI Models (One-Time Setup)
+
+Mango uses five small, free, open-source AI files (~75 MB total) so detection runs completely offline on your computer. You only have to do this once.
+
+### Option A — One-line automatic download (fastest)
+
+- **On Mac or Linux:** Open the **Terminal** app, paste this line, and press **Enter**:
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/Abdullah73k/mango/main/scripts/fetch_models.sh | bash
+  ```
+- **On Windows:** Open **PowerShell**, paste this line, and press **Enter**:
+  ```powershell
+  irm https://raw.githubusercontent.com/Abdullah73k/mango/main/scripts/fetch_models.ps1 | iex
+  ```
+
+<details>
+<summary><strong>Option B — Click to download manually (no Terminal needed)</strong></summary>
+
+1. Download these 5 files and save them with the exact filenames shown:
+
+   | File to save as | Direct Download Link | What it does |
+   | --- | --- | --- |
+   | `anime_rating_mnv3_v1_384.onnx` | [Download (~8 MB)](https://huggingface.co/deepghs/anime_rating/resolve/main/mobilenetv3_v1_pruned_ls0.1/model.onnx) | Fast safe-vs-explicit page check |
+   | `booru_yolov8s_aa11.onnx` | [Download (~21 MB)](https://huggingface.co/deepghs/booru_yolo/resolve/main/yolov8s_aa11/model.onnx) | Finds explicit body areas |
+   | `nevermore_v2_big_640.onnx` | [Download (~36 MB)](https://huggingface.co/kinkyrvn/nevermore/resolve/main/det_v2_big/det_v2_big_640.onnx) | Avoids blurring shirtless male characters |
+   | `marco_balloon_v8n_480.onnx` | [Download (~6 MB)](https://huggingface.co/marco0antonio/Manga-Balloon-Detector/resolve/main/yolo.onnx) | Keeps speech bubbles sharp |
+   | `manga109_yolo11n.onnx` | [Download (~5 MB)](https://huggingface.co/deepghs/manga109_yolo/resolve/main/v2023.12.07_n_yv11/model.onnx) | Protects character faces and text |
+
+2. Put all 5 files into your Mango models folder (create it if it doesn't exist):
+   - **Mac / Linux:** `~/.cache/mango/models` *(in Finder, press `Cmd + Shift + G`, type `~/.cache/mango/models`, and press Enter)*
+   - **Windows:** `%LOCALAPPDATA%\mango\models` *(paste `%LOCALAPPDATA%\mango\models` into the File Explorer address bar and press Enter)*
+
+</details>
+
+---
+
+## Step 3: Install & Open
+
+### Mac
+1. Double-click **`Mango-0.3.0-macos-arm64.dmg`** and drag **Mango** into **Applications**.
+2. Open **Mango** from Applications.
+   - *If macOS says it couldn't verify the developer:* open **System Settings → Privacy & Security**, scroll down, and click **Open Anyway**.
+3. Click **Grant Screen Access** inside Mango's **Live Shield** tab and turn Mango on in System Settings.
+4. Open any manga in your browser or reader — Mango blurs explicit areas automatically as you scroll and runs quietly from your menu bar.
+
+### Windows
+1. Double-click **`Mango-0.3.0-windows-x86_64-setup.exe`** and follow the installer.
+   - *If Windows SmartScreen appears:* click **More info → Run anyway**.
+2. Open **Mango** from the Start Menu.
 
 ### Linux
-- **Debian / Ubuntu:**
+- **Ubuntu / Debian:**
   ```sh
   sudo apt install ./Mango-0.3.0-linux-x86_64.deb
-  /usr/share/mango/fetch_models.sh
   mango
   ```
-- **Portable tarball (any distro):**
+- **Any Linux distro (portable `.tar.gz`):**
   ```sh
   tar -xzf Mango-0.3.0-linux-x86_64.tar.gz
   cd mango-0.3.0-linux-x86_64
   ./install.sh
-  ./scripts/fetch_models.sh
   mango
   ```
 
-### Windows
-1. Run `Mango-0.3.0-windows-x86_64-setup.exe` (or unzip `Mango-0.3.0-windows-x86_64.zip`).
-2. Download the AI models once in PowerShell:
-   ```powershell
-   powershell -File scripts\fetch_models.ps1
-   ```
-3. Launch **Mango** from the Start Menu (or run `mango blur` / `mango scan` in PowerShell).
+---
 
-## Download AI Models (One-Time Setup)
+## Speed & Accuracy (Apple Silicon)
 
-Mango uses open-source ONNX models hosted on Hugging Face (~75 MB total) stored locally on your machine:
-
-```sh
-# macOS & Linux (saves to ~/.cache/mango/models)
-./scripts/fetch_models.sh
-```
-
-```powershell
-# Windows (saves to %LOCALAPPDATA%\mango\models)
-powershell -File scripts\fetch_models.ps1
-```
-
-## Quick Commands
-
-You can use Mango from the desktop app or directly from the terminal:
-
-```sh
-mango                                 # Open the desktop app & menu bar shield
-mango blur page.webp blurred.jpg      # Blur explicit regions on a single page
-mango scan ./chapter --out ./blurred  # Blur an entire manga chapter folder
-mango status                          # Check live shield status
-mango doctor                          # Run quick diagnostics (models, permissions, signing)
-```
-
-## Measured Performance (Apple Silicon)
-
-Tested live in Brave Browser and across 6,421 manga pages spanning 12 series:
+Tested live while scrolling in Brave Browser and across 6,421 manga pages from 12 series:
 
 | Metric | Measured Result |
 | --- | --- |
-| Live detection latency (Apple Neural Engine) | `~10 ms` end-to-end |
-| Scroll tracking drift | `0.9 px` normal scroll · `2.0 px` fast flick |
-| Idle CPU / RAM | `0%` CPU when still · `~186 MB` flat RAM |
+| Blur reaction speed | `~10 ms` end-to-end |
+| Scroll lock accuracy | `0.9 px` normal scroll · `2.0 px` fast flick |
+| Idle impact on laptop | `0%` CPU when still · `~186 MB` flat RAM |
 | False blurs on clean pages & shirtless men | `0 / 384` tested safe & action pages |
 
-## Build from Source
+---
 
-Mango is written in [Blood](https://github.com/anomalyco/blood) (`v0.0.25`) with a small native C / Objective-C engine for GPU blur, scroll tracking, and ONNX Runtime inference.
+## Terminal Commands (Optional)
 
-### Prerequisites
-- [Blood `v0.0.25`](https://github.com/anomalyco/blood/releases/tag/v0.0.25) (`blood --version`)
-- [ONNX Runtime](https://github.com/microsoft/onnxruntime/releases) (`brew install onnxruntime` on macOS)
-
-### Verify & Build Installers
+You can use Mango purely through its desktop window, or run it from the terminal:
 
 ```sh
-# Fetch locked Blood packages and run all checks
+mango                                 # Open the desktop app
+mango blur page.webp blurred.jpg      # Blur explicit areas on one image
+mango scan ./chapter --out ./blurred  # Blur a whole folder of manga pages
+mango status                          # Check if the live shield is running
+mango doctor                          # Check models, permissions, and setup
+```
+
+---
+
+## For Developers: Build from Source
+
+Mango is written in [Blood](https://github.com/anomalyco/blood) (`v0.0.25`) with a native C / Objective-C engine. You **do not** need any of the tools below if you used the installers above.
+
+### Exact Prerequisite Downloads
+
+| Prerequisite | Direct Download / Install Link | Needed on |
+| --- | --- | --- |
+| **Blood `v0.0.25`** | [Mac Apple Silicon](https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-macos-arm64.tar.gz) · [Linux x86_64](https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz) · [Linux arm64](https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-arm64.tar.gz) · [Windows x86_64](https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-windows-x86_64.zip) | All OSes |
+| **ONNX Runtime** | Mac: [Homebrew](https://brew.sh/) (`brew install onnxruntime`)<br>Linux: [x86_64 `1.20.1`](https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-linux-x64-1.20.1.tgz) · [arm64 `1.20.1`](https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-linux-aarch64-1.20.1.tgz)<br>Windows: [x86_64 `1.20.1`](https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-win-x64-1.20.1.zip) *(extract to `vendor/onnxruntime`)* | All OSes |
+| **`wgpu-native` `v29.0.1.1`** | [Linux x86_64](https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip) · [Linux arm64](https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-aarch64-release.zip) *(copy `include/webgpu` & `libwgpu_native.so` to `/usr/local`)* | Linux only |
+| **C Compiler & SDK** | Mac: Xcode Command Line Tools (`xcode-select --install`)<br>Linux: `clang-19` + `lld-19`<br>Windows: [LLVM / Clang](https://github.com/llvm/llvm-project/releases) + [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) *(+ optional [Inno Setup 6](https://jrsoftware.org/isdl.php) for `.exe`)* | All OSes |
+
+### Check & Build Commands
+
+```sh
+# 1. Fetch locked Blood packages and run all checks & tests
 blood pkg fetch
 ./scripts/check
 
-# Build & install Mango.app locally on macOS
-./scripts/build-app.sh --install --open
+# 2. Download AI models
+./scripts/fetch_models.sh
 
-# Build distributable installers
-./scripts/release-macos.sh            # -> dist/release/Mango-0.3.0-macos-arm64.dmg + .zip
-./scripts/release-linux.sh            # -> dist/release/Mango-0.3.0-linux-<arch>.deb + .tar.gz
+# 3. Build installers
+./scripts/release-macos.sh            # Mac: dist/release/Mango-0.3.0-macos-arm64.dmg + .zip
+./scripts/release-linux.sh            # Linux: dist/release/Mango-0.3.0-linux-<arch>.deb + .tar.gz
 ```
 
 ```powershell
-# Windows (after placing onnxruntime-win-x64 into vendor\onnxruntime)
-powershell -File scripts\release-windows.ps1   # -> dist\release\Mango-0.3.0-windows-x86_64-setup.exe + .zip
+# Windows: build dist\release\Mango-0.3.0-windows-x86_64-setup.exe + .zip
+powershell -File scripts\release-windows.ps1
 ```
 
-## Project Layout
+### Project Layout
 
 ```text
 .
 ├── package.blood          # Blood package manifest and per-OS native links
-├── main.blood             # CLI entry point (app, blur, scan, status, doctor)
+├── main.blood             # Entry point (desktop app + CLI commands)
 ├── ui_*.blood             # Native desktop UI built with Blood pkg/ui
 ├── config.blood           # Settings persistence and defaults
 ├── pipeline.blood         # Detection cascade, masking, and blur orchestration
