@@ -1,4 +1,4 @@
-# Research Findings & Model Benchmarks (`noramlmanga`)
+# Research Findings & Model Benchmarks (`mango`)
 
 This document summarizes our 10-agent literature sweep, Neon XHigh synthesis, and head-to-head local benchmarks on Apple M5 (16 GB unified memory) against **93 real black-and-white manga pages** (*Soul Eater* Chapters 0.2 & 5: 4 pages with explicit/ecchi nudity containing 12+ explicit regions, 89 clean SFW pages).
 
@@ -56,6 +56,6 @@ Because Stage 2 runs **only on the ~4–5% of pages confirmed to contain nudity*
 
 ## 5. Next Phases (Roadmap)
 
-1. **Phase 1 (Shipped Today):** Native Blood `v0.0.25` CLI + localhost live HTTP daemon (`noramlmanga serve`) + Brave MV3 Extension (`extension/`) with `document_start` anti-FOUC shielding, 3200px lookahead prefetching, zero-copy `file://` support, and `<1 ms` cache hits.
+1. **Phase 1 (Initial Prototype):** Native Blood `v0.0.25` CLI + local detector pipeline. Superseded in v0.3 by the native cross-platform desktop shield (`mango`), GPU `CABackdropLayer` overlay, and scroll-delta tracker.
 2. **Phase 2 (Zero-Dylib Apple Neural Engine Speedup):** Export static-shape `[1, 3, 384, 384]` / `[1, 3, 640, 640]` FP16 CoreML `.mlpackage` models and swap `ort_shim.c` for an ~80-line Objective-C ARC `coreml_shim.m` (`MLComputeUnitsCPUAndNeuralEngine`), cutting latency by ~5–8× (~2–5 ms/page amortized on M5 ANE, ~2W draw, zero external Homebrew dylibs) + add an ephemeral idle auto-exit worker for 0 MB idle RAM.
 3. **Phase 3 (Custom Tiny Distilled Detector + Native Messaging):** Fine-tune a single **~5 MB `YOLO26n-seg`** (with contrastive confuser classes: `clothed_cleavage`, `swimsuit_bikini`, `male_bare_chest` + synthetic XDoG/screentone augmentation) to get tight polygon masks in one pass, and add a Brave Native Messaging host + macOS menu bar toggle ("turn on -> always ready").

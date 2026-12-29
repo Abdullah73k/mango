@@ -84,8 +84,6 @@ BUNDLE="$OUT_DIR/$APP_NAME.app"
 BUILT_BIN="$OUT_DIR/$EXEC_NAME.release"
 
 mkdir -p "$OUT_DIR"
-# Clean up retired NoramlManga legacy bundle if present
-rm -rf "$OUT_DIR/NoramlManga.app"
 
 # 1. Build release Blood binary
 if [ "$SKIP_BUILD" = 0 ]; then
@@ -253,7 +251,7 @@ sign_items() {
   else
     local kc_args=()
     [ -n "${SIGN_KEYCHAIN:-}" ] && kc_args=(--keychain "$SIGN_KEYCHAIN")
-    codesign --force --timestamp=none "${kc_args[@]}" --sign "$IDENTITY" "$@" 2>/dev/null
+    codesign --force --timestamp=none ${kc_args[@]+"${kc_args[@]}"} --sign "$IDENTITY" "$@" 2>/dev/null
   fi
 }
 
@@ -268,8 +266,8 @@ sign_bundle() {
     # 100% permanent across every rebuild (macOS TCC never invalidates on update!)
     dr_args=(--requirements "=designated => identifier \"$BUNDLE_ID\" and certificate leaf = H\"$IDENTITY\"")
   fi
-  sign_items --identifier "$BUNDLE_ID" "${dr_args[@]}" "$BUNDLE/Contents/MacOS/$EXEC_NAME"
-  sign_items --identifier "$BUNDLE_ID" "${dr_args[@]}" "$BUNDLE"
+  sign_items --identifier "$BUNDLE_ID" ${dr_args[@]+"${dr_args[@]}"} "$BUNDLE/Contents/MacOS/$EXEC_NAME"
+  sign_items --identifier "$BUNDLE_ID" ${dr_args[@]+"${dr_args[@]}"} "$BUNDLE"
 }
 
 echo "==> Signing $APP_NAME.app (identity: $IDENTITY)..."
@@ -320,9 +318,6 @@ if [ "$DO_INSTALL" = 1 ]; then
     exit 1
   fi
   rm -rf "$BACKUP"
-
-  # Remove stale legacy app/symlink if present
-  rm -rf "$HOME/Applications/NoramlManga.app" "$HOME/.local/bin/noramlmanga"
 
   if [ "$TEST_BUILD" = 0 ]; then
     mkdir -p "$HOME/.local/bin"

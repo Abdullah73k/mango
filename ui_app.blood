@@ -1,7 +1,7 @@
-namespace noramlmanga
+namespace mango
 
 priv const MANGO_VERSION: str = "0.3.0"
-priv const MANGO_UPDATE_REPO: str = "Abdullah73k/noramlmanga"
+priv const MANGO_UPDATE_REPO: str = "Abdullah73k/mango"
 priv const TOAST_DURATION_NS: u64 = 3_000_000_000u64
 priv const PERM_STALE_DELAY_NS: u64 = 2_000_000_000u64
 priv const PERM_WATCH_INTERVAL_NS: u64 = 2_000_000_000u64
@@ -620,7 +620,7 @@ priv fn refresh_telemetry_and_tray(
     mut last_tray_active: i32,
     mut last_tray_paused: i32,
     mut last_tray_regs: u64
-) needs { MangoEngineSys, ShieldSys, UpdaterSys } {
+) needs { EngineSys, ShieldSys, UpdaterSys } {
     let now_ns = std.perf.now_ns()
     if s.paused_until_ns > 0u64 && now_ns >= s.paused_until_ns {
         s.paused_until_ns = 0u64
@@ -675,7 +675,7 @@ priv fn refresh_telemetry_and_tray(
 }
 
 /// Launch the native cross-platform Blood desktop application (`Mango.app`).
-pub fn run_desktop_app() -> u8 needs { OrtSys, ShieldSys, MangoEngineSys, UpdaterSys, ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+pub fn run_desktop_app() -> u8 needs { OrtSys, ShieldSys, EngineSys, UpdaterSys, ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     // Single-instance guard: if Mango is already running, focus it and exit 0.
     let lock_rc = ShieldSys.acquire_instance_lock()
     if lock_rc == 1i32 {
@@ -696,8 +696,8 @@ pub fn run_desktop_app() -> u8 needs { OrtSys, ShieldSys, MangoEngineSys, Update
     let initial_perm = ShieldSys.probe_screen_permission()
     let models_dir = resolve_active_models_dir(cfg)
     let start_rc = mango_start_engine(models_dir, cfg.system.compute_mode.to_ort_mode(), cfg.system.ort_threads.to_i32())
-    defer MangoEngineSys.stop()
-    let wake_fd = MangoEngineSys.wake_fd()
+    defer EngineSys.stop()
+    let wake_fd = EngineSys.wake_fd()
 
     mango_push_ignored_apps(cfg.system.ignored_apps)
     mango_push_engine_config(cfg, false)
@@ -783,7 +783,7 @@ pub fn run_desktop_app() -> u8 needs { OrtSys, ShieldSys, MangoEngineSys, Update
         }
 
         // Always drain wakeup pipe so `sh.fd` never busy-spins.
-        MangoEngineSys.drain_wake()
+        EngineSys.drain_wake()
 
         // Drain menu bar tray, reopen, focus, and local IPC actions.
         loop {

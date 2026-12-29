@@ -1,8 +1,15 @@
 Package {
-    name: "noramlmanga"
+    name: "mango"
     version: "0.3.0"
     toolchain: "0.0.25"
-    entry: "noramlmanga.main"
+    entry: "mango.main"
+    windows: Windows {
+        icon: "assets/AppIcon.ico"
+        product: "Mango"
+        description: "Live local manga privacy shield"
+        company: "Abdullah73k"
+        copyright: "Copyright (c) 2026 Abdullah73k"
+    }
     deps: [
         Dep { name: "image", source: .Blood }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
@@ -38,7 +45,15 @@ Package {
         }
         linux: Link {
             c_sources: ["c/shield_linux.c", "c/mango_engine_linux.c", "c/updater_linux.c"]
-            c_flags: ["-std=c17", "-O2"]
+            c_flags: ["-std=c17", "-O2", "-I/usr/local/include"]
+            libs: ["onnxruntime", "m"]
+            ld_flags: ["-pthread", "-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib"]
+        }
+        windows: Link {
+            c_sources: ["c/shield_windows.c", "c/mango_engine_windows.c", "c/updater_windows.c"]
+            c_flags: ["-std=c17", "-O2", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-D_CRT_SECURE_NO_WARNINGS", "-Ivendor/onnxruntime/include"]
+            libs: ["onnxruntime", "user32", "advapi32"]
+            ld_flags: ["-Lvendor/onnxruntime/lib"]
         }
     }
 }

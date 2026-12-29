@@ -1,4 +1,4 @@
-namespace noramlmanga
+namespace mango
 
 /// Foreign C shim wrapping ONNX Runtime (`c/ort_shim.c`) with shared `OrtEnv` and Apple CoreML ANE support,
 /// flat `@ptr` slices, and opaque `u64` session handles so Blood code requires zero `std.Unsafe`.

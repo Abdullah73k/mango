@@ -25,23 +25,24 @@ from onnxconverter_common import float16
 import onnxruntime as ort
 
 DEFAULT_MODELS = {
-    "anime_dbrating_mnv3": (
-        os.path.expanduser("~/.cache/noramlmanga/models/anime_dbrating_mnv3.onnx"),
+    "anime_rating_mnv3_v1_384": (
+        os.path.expanduser("~/.cache/mango/models/anime_rating_mnv3_v1_384.onnx"),
         [1, 3, 384, 384],
     ),
     "booru_yolov8s_aa11": (
-        os.path.expanduser("~/.cache/noramlmanga/models/booru_yolov8s_aa11.onnx"),
+        os.path.expanduser("~/.cache/mango/models/booru_yolov8s_aa11.onnx"),
         [1, 3, 640, 640],
     ),
-    "anime_censor_s": (
-        os.path.expanduser(
-            "~/.cache/huggingface/hub/models--deepghs--anime_censor_detection/"
-            "snapshots/0cf62fd6b28213b40ae0c0055f92e7ae6a96bdc2/censor_detect_v1.0_s/model.onnx"
-        ),
+    "nevermore_v2_big_640": (
+        os.path.expanduser("~/.cache/mango/models/nevermore_v2_big_640.onnx"),
         [1, 3, 640, 640],
+    ),
+    "marco_balloon_v8n_480": (
+        os.path.expanduser("~/.cache/mango/models/marco_balloon_v8n_480.onnx"),
+        [1, 3, 480, 480],
     ),
     "manga109_yolo11n": (
-        os.path.expanduser("~/.cache/noramlmanga/models/manga109_yolo11n.onnx"),
+        os.path.expanduser("~/.cache/mango/models/manga109_yolo11n.onnx"),
         [1, 3, 640, 640],
     ),
 }

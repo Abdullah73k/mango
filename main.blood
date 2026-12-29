@@ -1,4 +1,4 @@
-namespace noramlmanga
+namespace mango
 
 @derive(std.Json)
 priv struct OfflineStatus {
@@ -644,7 +644,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
 
     // Parse CLI BEFORE touching GUI/Metal/locks.
     if args.len() == 0 || args[0] == "app" || args[0].starts_with("-psn_") {
-        provide { noramlmanga.OrtSys, noramlmanga.ShieldSys, noramlmanga.MangoEngineSys, noramlmanga.UpdaterSys, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+        provide { mango.OrtSys, mango.ShieldSys, mango.EngineSys, mango.UpdaterSys, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
             return run_desktop_app()
         }
     }
@@ -659,34 +659,34 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         return 0
     }
     if cmd == "--probe-screen-access" {
-        provide { noramlmanga.ShieldSys } {
+        provide { mango.ShieldSys } {
             let code = ShieldSys.probe_screen_access_cli()
             return (code & 0xFFi32).to_u8()
         }
     }
     if cmd == "status" {
-        provide { noramlmanga.ShieldSys } {
+        provide { mango.ShieldSys } {
             return cmd_status(args)
         }
     }
     if cmd == "doctor" {
-        provide { noramlmanga.ShieldSys } {
+        provide { mango.ShieldSys } {
             return cmd_doctor(args)
         }
     }
     if cmd == "open" || cmd == "hide" || cmd == "toggle" || cmd == "resume" || cmd == "quit" {
-        provide { noramlmanga.ShieldSys } {
+        provide { mango.ShieldSys } {
             return cmd_ipc_simple(cmd)
         }
     }
     if cmd == "pause" {
-        provide { noramlmanga.ShieldSys } {
+        provide { mango.ShieldSys } {
             return cmd_pause(args)
         }
     }
     if cmd == "qa-render" {
         let out_dir = if args.len() >= 2 { args[1].clone() } else { "ui_qa" }
-        provide { noramlmanga.OrtSys, noramlmanga.ShieldSys, noramlmanga.MangoEngineSys, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+        provide { mango.OrtSys, mango.ShieldSys, mango.EngineSys, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
             return run_ui_qa_render(out_dir)
         }
     }
@@ -709,11 +709,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     }
 
     if cmd == "blur" {
-        provide { noramlmanga.OrtSys } {
+        provide { mango.OrtSys } {
             cmd_blur(args, cfg, models_dir, compute_mode)
         }
     } else if cmd == "scan" {
-        provide { noramlmanga.OrtSys } {
+        provide { mango.OrtSys } {
             cmd_scan(args, cfg, models_dir, compute_mode)
         }
     } else {

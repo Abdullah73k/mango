@@ -54,7 +54,7 @@ void mango_updater_check(const char *current_version, const char *repo_slug) {
         MANGO_UPD_ERROR,
         0,
         (current_version && current_version[0] != '\0') ? current_version : "0.3.0",
-        "In-app updates are currently macOS-only"
+        "Download the latest Linux package from GitHub Releases"
     );
 }
 
@@ -63,7 +63,7 @@ void mango_updater_download_and_install(void) {
         MANGO_UPD_ERROR,
         0,
         NULL,
-        "In-app updates are currently macOS-only"
+        "Download the latest Linux package from GitHub Releases"
     );
 }
 

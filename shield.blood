@@ -1,4 +1,4 @@
-namespace noramlmanga
+namespace mango
 
 /// Native OS permissions, recovery, single-instance IPC, menu bar tray, Dock visibility,
 /// and LaunchAgent bridge (`c/shield_macos.m` / `c/shield_linux.c`).
@@ -39,7 +39,7 @@ pub extern service ShieldSys {
 ///   - 120 Hz GPU CABackdropLayer + CALayer superellipse mask translation
 ///   - Async 100%-ANE 5-model cascade with Delta-Y inflight latency compensation & male-chest veto
 ///   - Zero-CPU pipe wakeup FD for Blood `ui.app.Shell.fd`
-pub extern service MangoEngineSys {
+pub extern service EngineSys {
     fn start(models_dir: std.ffi.CStr, compute_mode: i32, ort_threads: i32) -> i32 = "mango_engine_start";
     fn stop() -> () = "mango_engine_stop";
     fn reload_models(models_dir: std.ffi.CStr, compute_mode: i32, ort_threads: i32) -> i32 = "mango_engine_reload_models";
@@ -182,26 +182,26 @@ pub fn shield_ipc_call(cmd: str) -> (i32, str) needs { ShieldSys } {
     }
 }
 
-pub fn mango_start_engine(models_dir: str, compute_mode: i32, threads: i32) -> i32 needs { MangoEngineSys } {
+pub fn mango_start_engine(models_dir: str, compute_mode: i32, threads: i32) -> i32 needs { EngineSys } {
     provide { std.mem.Arena } {
         let cdir = std.ffi.CStr.from_str(models_dir) catch {
             std.Malformed { .. } => return -1i32
         }
-        MangoEngineSys.start(cdir, compute_mode, threads)
+        EngineSys.start(cdir, compute_mode, threads)
     }
 }
 
-pub fn mango_reload_engine_models(models_dir: str, compute_mode: i32, threads: i32) -> i32 needs { MangoEngineSys } {
+pub fn mango_reload_engine_models(models_dir: str, compute_mode: i32, threads: i32) -> i32 needs { EngineSys } {
     provide { std.mem.Arena } {
         let cdir = std.ffi.CStr.from_str(models_dir) catch {
             std.Malformed { .. } => return -1i32
         }
-        MangoEngineSys.reload_models(cdir, compute_mode, threads)
+        EngineSys.reload_models(cdir, compute_mode, threads)
     }
 }
 
-pub fn mango_push_engine_config(config: AppConfig, paused: bool) needs { MangoEngineSys } {
-    MangoEngineSys.configure(
+pub fn mango_push_engine_config(config: AppConfig, paused: bool) needs { EngineSys } {
+    EngineSys.configure(
         if config.protection.enabled { 1i32 } else { 0i32 },
         if paused { 1i32 } else { 0i32 },
         config.protection.display_mode.to_i32(),
@@ -226,17 +226,17 @@ pub fn mango_push_engine_config(config: AppConfig, paused: bool) needs { MangoEn
     )
 }
 
-pub fn mango_push_ignored_apps(ignored: Vec<str>) needs { MangoEngineSys } {
+pub fn mango_push_ignored_apps(ignored: Vec<str>) needs { EngineSys } {
     let joined = std.text.join(ignored, "\n")
     provide { std.mem.Arena } {
         let cstr = std.ffi.CStr.from_str(joined) catch {
             std.Malformed { .. } => return
         }
-        MangoEngineSys.set_ignored_apps(cstr)
+        EngineSys.set_ignored_apps(cstr)
     }
 }
 
-pub fn mango_poll_telemetry() -> EngineTelemetry needs { MangoEngineSys } {
+pub fn mango_poll_telemetry() -> EngineTelemetry needs { EngineSys } {
     let fs: u64 = 0u64
     let saved: u64 = 0u64
     let regs: u64 = 0u64
@@ -247,7 +247,7 @@ pub fn mango_poll_telemetry() -> EngineTelemetry needs { MangoEngineSys } {
     let ready: i32 = 0i32
     let ign: i32 = 0i32
     let running: i32 = 0i32
-    MangoEngineSys.telemetry(
+    EngineSys.telemetry(
         mut fs, mut saved, mut regs, mut active_r, mut trk_us, mut inf_ms,
         mut mode, mut ready, mut ign, mut running
     )
@@ -265,12 +265,12 @@ pub fn mango_poll_telemetry() -> EngineTelemetry needs { MangoEngineSys } {
     }
 }
 
-pub fn mango_read_active_app() -> (str, str) needs { MangoEngineSys } {
+pub fn mango_read_active_app() -> (str, str) needs { EngineSys } {
     let name_buf: Vec<u8> = Vec.filled(256u64, 0u8)
     let bundle_buf: Vec<u8> = Vec.filled(256u64, 0u8)
     let ncap = name_buf.len()
     let bcap = bundle_buf.len()
-    let _ = MangoEngineSys.active_app(mut name_buf.view_of_mut(), ncap, mut bundle_buf.view_of_mut(), bcap)
+    let _ = EngineSys.active_app(mut name_buf.view_of_mut(), ncap, mut bundle_buf.view_of_mut(), bcap)
     let nlen = for i in 0..ncap { if name_buf[i] == 0u8 { break i } } else { ncap }
     let blen = for i in 0..bcap { if bundle_buf[i] == 0u8 { break i } } else { bcap }
     let nm = if nlen > 0u64 {
@@ -286,12 +286,12 @@ pub fn mango_read_active_app() -> (str, str) needs { MangoEngineSys } {
     (move nm, move bid)
 }
 
-pub fn mango_read_last_external_app() -> (str, str) needs { MangoEngineSys } {
+pub fn mango_read_last_external_app() -> (str, str) needs { EngineSys } {
     let name_buf: Vec<u8> = Vec.filled(256u64, 0u8)
     let bundle_buf: Vec<u8> = Vec.filled(256u64, 0u8)
     let ncap = name_buf.len()
     let bcap = bundle_buf.len()
-    let _ = MangoEngineSys.last_external_app(mut name_buf.view_of_mut(), ncap, mut bundle_buf.view_of_mut(), bcap)
+    let _ = EngineSys.last_external_app(mut name_buf.view_of_mut(), ncap, mut bundle_buf.view_of_mut(), bcap)
     let nlen = for i in 0..ncap { if name_buf[i] == 0u8 { break i } } else { ncap }
     let blen = for i in 0..bcap { if bundle_buf[i] == 0u8 { break i } } else { bcap }
     let nm = if nlen > 0u64 {
@@ -307,11 +307,11 @@ pub fn mango_read_last_external_app() -> (str, str) needs { MangoEngineSys } {
     (move nm, move bid)
 }
 
-pub fn mango_read_last_error() -> (i32, str) needs { MangoEngineSys } {
+pub fn mango_read_last_error() -> (i32, str) needs { EngineSys } {
     let code: i32 = 0i32
     let buf: Vec<u8> = Vec.filled(256u64, 0u8)
     let cap = buf.len()
-    let n = MangoEngineSys.last_error(mut code, mut buf.view_of_mut(), cap)
+    let n = EngineSys.last_error(mut code, mut buf.view_of_mut(), cap)
     let msg = if n > 0u64 {
         std.text.from_utf8_slice(buf.view_of()[0..n]) ?? ""
     } else {

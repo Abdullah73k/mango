@@ -1,4 +1,4 @@
-namespace noramlmanga
+namespace mango
 
 pub struct ProcessResult {
     pub report: PageReport

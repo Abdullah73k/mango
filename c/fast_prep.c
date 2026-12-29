@@ -4,6 +4,25 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+#include <malloc.h>
+static void *mango_aligned_alloc64(size_t sz) {
+    return _aligned_malloc(sz, 64u);
+}
+static void mango_aligned_free(void *p) {
+    if (p) _aligned_free(p);
+}
+#else
+static void *mango_aligned_alloc64(size_t sz) {
+    void *mem = NULL;
+    if (posix_memalign(&mem, 64u, sz) != 0) return NULL;
+    return mem;
+}
+static void mango_aligned_free(void *p) {
+    free(p);
+}
+#endif
+
 #if defined(__APPLE__) && !defined(FAST_PREP_FORCE_PORTABLE)
 #define MANGO_USE_ACCELERATE 1
 #include <Accelerate/Accelerate.h>
@@ -29,10 +48,10 @@ void fast_prep_scratch_init(FastPrepScratch *scratch) {
 
 void fast_prep_scratch_destroy(FastPrepScratch *scratch) {
     if (!scratch) return;
-    free(scratch->resize_buf);
-    free(scratch->vimage_temp);
-    free(scratch->blur_tmp);
-    free(scratch->blur_tmp2);
+    mango_aligned_free(scratch->resize_buf);
+    mango_aligned_free(scratch->vimage_temp);
+    mango_aligned_free(scratch->blur_tmp);
+    mango_aligned_free(scratch->blur_tmp2);
     memset(scratch, 0, sizeof(*scratch));
 }
 
@@ -40,11 +59,11 @@ static uint8_t *ensure_u8_buf(uint8_t **ptr, size_t *cap, size_t needed) {
     if (needed == 0) return *ptr;
     if (*ptr && *cap >= needed) return *ptr;
     size_t alloc_sz = (needed + 63u) & ~(size_t)63u;
-    void *mem = NULL;
-    if (posix_memalign(&mem, 64u, alloc_sz) != 0 || !mem) {
+    void *mem = mango_aligned_alloc64(alloc_sz);
+    if (!mem) {
         return NULL;
     }
-    free(*ptr);
+    mango_aligned_free(*ptr);
     *ptr = (uint8_t *)mem;
     *cap = alloc_sz;
     return *ptr;
@@ -55,11 +74,11 @@ static void *ensure_void_buf(void **ptr, size_t *cap, size_t needed) {
     if (needed == 0) return *ptr;
     if (*ptr && *cap >= needed) return *ptr;
     size_t alloc_sz = (needed + 63u) & ~(size_t)63u;
-    void *mem = NULL;
-    if (posix_memalign(&mem, 64u, alloc_sz) != 0 || !mem) {
+    void *mem = mango_aligned_alloc64(alloc_sz);
+    if (!mem) {
         return NULL;
     }
-    free(*ptr);
+    mango_aligned_free(*ptr);
     *ptr = mem;
     *cap = alloc_sz;
     return *ptr;

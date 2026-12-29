@@ -11,6 +11,7 @@ concurrency:
 
 env:
   BLOOD_VERSION: "0.0.25"
+  ORT_VERSION: "1.20.1"
 
 jobs:
   check-macos-arm64:
@@ -50,16 +51,70 @@ jobs:
       - name: Add Blood to PATH
         run: echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
+      - name: Fetch Blood packages
+        run: blood pkg fetch
+
       - name: Run checks, lint, and tests
+        run: ./scripts/check
+
+  check-linux-x86_64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build & desktop dependencies
         run: |
           set -euo pipefail
-          if [ -x ./scripts/check ]; then
-            ./scripts/check
-          else
-            blood check
-            blood lint
-            blood test
-            clang -fsyntax-only -fobjc-arc -std=c17 -Wall -Wextra -Werror -Wdeprecated-declarations -Ic c/updater_macos.m
-            clang -fsyntax-only -std=c17 -Wall -Wextra -Werror -Ic c/fast_prep.c c/scroll_tracker.c
-            clang -fsyntax-only -std=c17 -Wall -Wextra -Werror -Ic -I/opt/homebrew/include c/ort_shim.c
-          fi
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang lld \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
+            libharfbuzz-dev libfontconfig1-dev libfreetype-dev libdbus-1-dev
+
+      - name: Install ONNX Runtime ${{ env.ORT_VERSION }}
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          url="https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-x64-${ORT_VERSION}.tgz"
+          curl -fsSL "$url" -o "$tmp/ort.tgz"
+          tar -xzf "$tmp/ort.tgz" -C "$tmp"
+          ort_dir="$tmp/onnxruntime-linux-x64-${ORT_VERSION}"
+          sudo cp -a "$ort_dir/include/"* /usr/local/include/
+          sudo cp -a "$ort_dir/lib/"libonnxruntime.so* /usr/local/lib/
+          sudo ldconfig
+
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-linux-x86_64-${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          ver="${BLOOD_VERSION}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          archive="blood-${ver}-linux-x86_64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          (cd "$tmp" && grep "  ${archive}$" SHA256SUMS.txt > archive.sha256 && sha256sum -c archive.sha256)
+          mkdir -p "$HOME/.blood/toolchains/v${ver}" "$HOME/.blood/bin"
+          tar -xzf "${tmp}/${archive}" -C "$HOME/.blood/toolchains/v${ver}"
+          ln -sfn "$HOME/.blood/toolchains/v${ver}/blood" "$HOME/.blood/bin/blood"
+
+      - name: Add Blood to PATH
+        run: echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch Blood packages
+        run: blood pkg fetch
+
+      - name: Run checks, lint, and tests
+        run: ./scripts/check

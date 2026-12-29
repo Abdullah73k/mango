@@ -16,20 +16,20 @@ permissions:
 
 env:
   BLOOD_VERSION: "0.0.25"
+  ORT_VERSION: "1.20.1"
 
 jobs:
-  release-macos-arm64:
-    runs-on: macos-15
-    timeout-minutes: 60
-
+  meta:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: Resolve release version
-        id: meta
+        id: resolve
         run: |
           set -euo pipefail
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${{ inputs.version }}" ]; then
@@ -47,6 +47,17 @@ jobs:
           fi
           echo "version=${ver}" >> "$GITHUB_OUTPUT"
           echo "tag=v${ver}" >> "$GITHUB_OUTPUT"
+
+  release-macos-arm64:
+    needs: meta
+    runs-on: macos-15
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install ONNX Runtime
         run: brew install onnxruntime
@@ -76,6 +87,9 @@ jobs:
 
       - name: Add Blood to PATH
         run: echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch Blood packages
+        run: blood pkg fetch
 
       - name: Configure Apple Developer ID signing (optional)
         id: signing
@@ -121,9 +135,9 @@ jobs:
             echo "notarize=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build and package macOS release
+      - name: Build and package macOS release (.dmg + .zip)
         env:
-          MANGO_VERSION: ${{ steps.meta.outputs.version }}
+          MANGO_VERSION: ${{ needs.meta.outputs.version }}
           MANGO_SIGN_IDENTITY: ${{ steps.signing.outputs.signed == 'true' && steps.signing.outputs.identity || '-' }}
           MANGO_SIGN_KEYCHAIN: ${{ steps.signing.outputs.signed == 'true' && steps.signing.outputs.keychain || '' }}
           MANGO_NOTARY_KEY: ${{ steps.signing.outputs.notarize == 'true' && steps.signing.outputs.notary_key || '' }}
@@ -145,24 +159,207 @@ jobs:
             security delete-keychain "${RUNNER_TEMP}/mango-release.keychain-db" || true
           fi
 
-      - name: Upload workflow artifacts
+      - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: mango-${{ steps.meta.outputs.version }}-macos-arm64
+          name: release-macos-arm64
           path: |
-            dist/release/Mango-${{ steps.meta.outputs.version }}-macos-arm64.zip
-            dist/release/Mango-${{ steps.meta.outputs.version }}-macos-arm64.dmg
-            dist/release/SHA256SUMS.txt
+            dist/release/Mango-${{ needs.meta.outputs.version }}-macos-arm64.dmg
+            dist/release/Mango-${{ needs.meta.outputs.version }}-macos-arm64.zip
+          if-no-files-found: error
+
+  release-linux:
+    needs: meta
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            blood_host: linux-x86_64
+            ort_arch: x64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            blood_host: linux-arm64
+            ort_arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build & desktop dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang lld patchelf dpkg-dev \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
+            libharfbuzz-dev libfontconfig1-dev libfreetype-dev libdbus-1-dev
+
+      - name: Install ONNX Runtime ${{ env.ORT_VERSION }}
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          url="https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-${{ matrix.ort_arch }}-${ORT_VERSION}.tgz"
+          curl -fsSL "$url" -o "$tmp/ort.tgz"
+          tar -xzf "$tmp/ort.tgz" -C "$tmp"
+          ort_dir="$tmp/onnxruntime-linux-${{ matrix.ort_arch }}-${ORT_VERSION}"
+          sudo cp -a "$ort_dir/include/"* /usr/local/include/
+          sudo cp -a "$ort_dir/lib/"libonnxruntime.so* /usr/local/lib/
+          sudo ldconfig
+
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-${{ matrix.blood_host }}-${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          ver="${BLOOD_VERSION}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          archive="blood-${ver}-${{ matrix.blood_host }}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          (cd "$tmp" && grep "  ${archive}$" SHA256SUMS.txt > archive.sha256 && sha256sum -c archive.sha256)
+          mkdir -p "$HOME/.blood/toolchains/v${ver}" "$HOME/.blood/bin"
+          tar -xzf "${tmp}/${archive}" -C "$HOME/.blood/toolchains/v${ver}"
+          ln -sfn "$HOME/.blood/toolchains/v${ver}/blood" "$HOME/.blood/bin/blood"
+
+      - name: Add Blood to PATH
+        run: echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch Blood packages
+        run: blood pkg fetch
+
+      - name: Build and package Linux release (.deb + .tar.gz)
+        env:
+          MANGO_VERSION: ${{ needs.meta.outputs.version }}
+          MANGO_ORT_LIB_DIR: /usr/local/lib
+        run: ./scripts/release-linux.sh --out-dir dist/release --arch ${{ matrix.arch }}
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: |
+            dist/release/Mango-${{ needs.meta.outputs.version }}-linux-${{ matrix.arch }}.deb
+            dist/release/Mango-${{ needs.meta.outputs.version }}-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  release-windows-x86_64:
+    needs: meta
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ONNX Runtime ${{ env.ORT_VERSION }}
+        shell: pwsh
+        run: |
+          $ver = $env:ORT_VERSION
+          $url = "https://github.com/microsoft/onnxruntime/releases/download/v$ver/onnxruntime-win-x64-$ver.zip"
+          $zip = Join-Path $env:RUNNER_TEMP "ort.zip"
+          $ext = Join-Path $env:RUNNER_TEMP "ort"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $ext -Force
+          New-Item -ItemType Directory -Force -Path "vendor" | Out-Null
+          Move-Item (Join-Path $ext "onnxruntime-win-x64-$ver") "vendor\onnxruntime"
+
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/blood-toolchain
+          key: blood-windows-x86_64-${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ver = $env:BLOOD_VERSION
+          $archive = "blood-$ver-windows-x86_64.zip"
+          $base = "https://github.com/anomalyco/blood/releases/download/v$ver"
+          $zip = Join-Path $env:RUNNER_TEMP $archive
+          $sums = Join-Path $env:RUNNER_TEMP "SHA256SUMS.txt"
+          Invoke-WebRequest -Uri "$base/$archive" -OutFile $zip
+          Invoke-WebRequest -Uri "$base/SHA256SUMS.txt" -OutFile $sums
+          $expected = (Get-Content $sums | Where-Object { $_ -match "  $([regex]::Escape($archive))$" }).Split(" ")[0].ToLowerInvariant()
+          $actual = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+          if ($expected -ne $actual) { throw "SHA-256 mismatch for $archive ($actual != $expected)" }
+          $dest = Join-Path $HOME "blood-toolchain"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+
+      - name: Add Blood to PATH
+        shell: pwsh
+        run: |
+          $dest = Join-Path $HOME "blood-toolchain"
+          Add-Content -Path $env:GITHUB_PATH -Value $dest
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (Test-Path $llvmBin) {
+            Add-Content -Path $env:GITHUB_PATH -Value $llvmBin
+          }
+
+      - name: Fetch Blood packages
+        shell: pwsh
+        run: blood pkg fetch
+
+      - name: Build and package Windows release (-setup.exe + .zip)
+        shell: pwsh
+        env:
+          MANGO_VERSION: ${{ needs.meta.outputs.version }}
+        run: ./scripts/release-windows.ps1 -OutDir dist/release
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x86_64
+          path: |
+            dist/release/Mango-${{ needs.meta.outputs.version }}-windows-x86_64-setup.exe
+            dist/release/Mango-${{ needs.meta.outputs.version }}-windows-x86_64.zip
+          if-no-files-found: error
+
+  publish-release:
+    needs: [meta, release-macos-arm64, release-linux, release-windows-x86_64]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-files
+          sha256sum Mango-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -lh
+
+      - name: Upload unified release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: mango-${{ needs.meta.outputs.version }}-all-platforms
+          path: release-files/*
           if-no-files-found: error
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: Mango ${{ steps.meta.outputs.version }}
+          tag_name: ${{ needs.meta.outputs.tag }}
+          name: Mango ${{ needs.meta.outputs.version }}
           generate_release_notes: true
-          files: |
-            dist/release/Mango-${{ steps.meta.outputs.version }}-macos-arm64.zip
-            dist/release/Mango-${{ steps.meta.outputs.version }}-macos-arm64.dmg
-            dist/release/SHA256SUMS.txt
+          files: release-files/*

@@ -1,4 +1,4 @@
-namespace noramlmanga
+namespace mango
 
 /// Native async auto-updater bridge (`c/updater_macos.m` / `c/updater_linux.c`).
 /// Checks GitHub Releases asynchronously, downloads with byte-level progress,
@@ -74,7 +74,7 @@ pub fn mango_poll_updater() -> UpdaterSnapshot needs { UpdaterSys } {
 }
 
 /// Starts an async GitHub Releases update check. Pass `""` for `repo_slug` to
-/// use `$MANGO_UPDATE_REPO` or the default `Abdullah73k/noramlmanga`.
+/// use `$MANGO_UPDATE_REPO` or the default `Abdullah73k/mango`.
 pub fn mango_updater_start_check(current_version: str, repo_slug: str) needs { UpdaterSys } {
     provide { std.mem.Arena } {
         let cver = std.ffi.CStr.from_str(current_version) catch {

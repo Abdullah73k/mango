@@ -1,4 +1,4 @@
-namespace noramlmanga
+namespace mango
 
 pub const CONFIG_SCHEMA_VERSION: u32 = 5u32
 
@@ -368,9 +368,19 @@ pub fn config_dir() -> str needs { std.sys.Env } {
             return std.path.join(xdg, "mango")
         }
     }
+    if std.sys.Env.var("APPDATA") is .Some(appdata) {
+        if !appdata.is_empty() {
+            return std.path.join(appdata, "mango")
+        }
+    }
     if std.sys.Env.var("HOME") is .Some(home) {
         if !home.is_empty() {
             return std.path.join(home, ".config/mango")
+        }
+    }
+    if std.sys.Env.var("USERPROFILE") is .Some(profile) {
+        if !profile.is_empty() {
+            return std.path.join(profile, ".config/mango")
         }
     }
     ".config/mango"
@@ -380,11 +390,8 @@ pub fn config_path() -> str needs { std.sys.Env } {
     std.path.join(config_dir(), "config.json")
 }
 
-pub fn default_models_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+pub fn default_models_dir() -> str needs { std.sys.Env } {
     if std.sys.Env.var("MANGO_MODELS") is .Some(d) {
-        if !d.is_empty() { return d }
-    }
-    if std.sys.Env.var("NORAMLMANGA_MODELS") is .Some(d) {
         if !d.is_empty() { return d }
     }
     let cache_base = if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) {
@@ -392,27 +399,22 @@ pub fn default_models_dir() -> str needs { std.sys.Env, std.sys.Fs } {
     } else {
         ""
     }
-    let home = std.sys.Env.var("HOME") ?? ""
-    let mango_dir = if !cache_base.is_empty() {
-        std.path.join(cache_base, "mango/models")
-    } else if !home.is_empty() {
-        std.path.join(home, ".cache/mango/models")
-    } else {
-        "models"
+    if !cache_base.is_empty() {
+        return std.path.join(cache_base, "mango/models")
     }
-    if (std.sys.Fs.exists(mango_dir) catch { std.sys.IoError { .. } => false }) {
-        return mango_dir
-    }
-    if !home.is_empty() {
-        let legacy = std.path.join(home, ".cache/noramlmanga/models")
-        if (std.sys.Fs.exists(legacy) catch { std.sys.IoError { .. } => false }) {
-            return legacy
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(local_app) {
+        if !local_app.is_empty() {
+            return std.path.join(local_app, "mango/models")
         }
     }
-    mango_dir
+    let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
+    if !home.is_empty() {
+        return std.path.join(home, ".cache/mango/models")
+    }
+    "models"
 }
 
-pub fn resolve_active_models_dir(config: AppConfig) -> str needs { std.sys.Env, std.sys.Fs } {
+pub fn resolve_active_models_dir(config: AppConfig) -> str needs { std.sys.Env } {
     if !config.system.models_dir.is_empty() {
         return config.system.models_dir.clone()
     }

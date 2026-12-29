@@ -6,9 +6,9 @@
 *.exp
 *.o
 *.obj
-/noramlmanga
 /mango
 dist/
+vendor/
 *.app/
 ui_qa/
 .venv/

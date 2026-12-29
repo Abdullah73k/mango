@@ -1,4 +1,4 @@
-namespace noramlmanga
+namespace mango
 
 test "gate rating normalizes both 3-class anime_rating and 4-class dbrating" {
     let safe_3: [f32; 3] = [0.94, 0.04, 0.02]

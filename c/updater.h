@@ -36,8 +36,8 @@ enum {
  *   GET https://api.github.com/repos/<repo_slug>/releases/latest
  *
  * - `current_version`: e.g. "0.3.0". If NULL/empty, uses CFBundleShortVersionString.
- * - `repo_slug`: e.g. "Abdullah73k/noramlmanga". If NULL/empty, checks
- *   $MANGO_UPDATE_REPO and falls back to "Abdullah73k/noramlmanga".
+ * - `repo_slug`: e.g. "Abdullah73k/mango". If NULL/empty, checks
+ *   $MANGO_UPDATE_REPO and falls back to "Abdullah73k/mango".
  *
  * Finds a matching macOS arm64 ZIP asset (`Mango-*-macos-arm64.zip` or
  * `Mango.app.zip`) and optional `SHA256SUMS.txt`, compares semver cleanly,

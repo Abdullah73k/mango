@@ -1,4 +1,4 @@
-namespace noramlmanga
+namespace mango
 
 @derive(Copy, Eq, Show)
 pub enum WinId {

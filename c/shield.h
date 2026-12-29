@@ -49,8 +49,8 @@ int32_t shield_request_screen_permission(void);
  * Returns 0 on success, <0 on failure. */
 int32_t shield_open_screen_settings(void);
 
-/* Resets stale TCC ScreenCapture entries off-thread for com.abdullah.mango and
- * com.abdullah.noramlmanga, re-requests Screen Recording access, opens System Settings,
+/* Resets stale TCC ScreenCapture entries off-thread for com.abdullah.mango,
+ * re-requests Screen Recording access, opens System Settings,
  * and wakes the app. Returns 0 on dispatch. */
 int32_t shield_reset_screen_permission(void);
 

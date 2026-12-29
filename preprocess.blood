@@ -1,4 +1,4 @@
-namespace noramlmanga
+namespace mango
 
 pub struct LetterboxTensor {
     pub data: Vec<f32>

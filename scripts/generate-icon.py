@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Generate Anomaly-grade macOS AppIcon.icns, icon_1024.png, and menu bar icons
-for NoramlManga using Pillow (2x supersampled 2048 -> 1024 Lanczos).
+for Mango using Pillow (2x supersampled 2048 -> 1024 Lanczos).
 """
 
 import math

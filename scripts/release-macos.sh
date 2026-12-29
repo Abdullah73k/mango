@@ -85,9 +85,9 @@ BUILD_ARGS=()
 
 if [ -n "$SIGN_IDENTITY" ]; then
   MANGO_VERSION="$VERSION" MANGO_SIGN_IDENTITY="$SIGN_IDENTITY" MANGO_SIGN_KEYCHAIN="$SIGN_KEYCHAIN" \
-    "$ROOT/scripts/build-app.sh" "${BUILD_ARGS[@]}"
+    "$ROOT/scripts/build-app.sh" ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"}
 else
-  MANGO_VERSION="$VERSION" "$ROOT/scripts/build-app.sh" "${BUILD_ARGS[@]}"
+  MANGO_VERSION="$VERSION" "$ROOT/scripts/build-app.sh" ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"}
 fi
 
 SRC_APP="$ROOT/dist/${APP_NAME}.app"
@@ -159,12 +159,18 @@ rm -f "$ZIP_OUT" "$DMG_OUT" "$SUMS_OUT"
 echo "==> Creating $ZIP_NAME..."
 /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP_OUT"
 
-# 5. Create compressed UDZO DMG with Applications symlink
+# 5. Create compressed UDZO DMG with Applications symlink + volume icon
 echo "==> Creating $DMG_NAME..."
 DMG_STAGE="$WORK/dmg-staging"
 mkdir -p "$DMG_STAGE"
 /usr/bin/ditto "$APP" "$DMG_STAGE/${APP_NAME}.app"
 ln -s /Applications "$DMG_STAGE/Applications"
+if [ -f "$ROOT/assets/AppIcon.icns" ]; then
+  cp "$ROOT/assets/AppIcon.icns" "$DMG_STAGE/.VolumeIcon.icns"
+  if command -v SetFile >/dev/null 2>&1; then
+    SetFile -a C "$DMG_STAGE" 2>/dev/null || true
+  fi
+fi
 
 # Retry hdiutil to handle intermittent macOS runner "Resource busy" failures.
 for attempt in 1 2 3 4 5; do
@@ -179,6 +185,18 @@ for attempt in 1 2 3 4 5; do
   rm -f "$DMG_OUT"
   sleep 10
 done
+
+echo "==> Verifying $DMG_NAME mounts and contains signed $APP_NAME.app..."
+DMG_MNT="$WORK/dmg-verify"
+mkdir -p "$DMG_MNT"
+hdiutil attach "$DMG_OUT" -nobrowse -readonly -mountpoint "$DMG_MNT" >/dev/null
+if [ ! -d "$DMG_MNT/${APP_NAME}.app" ] || [ ! -L "$DMG_MNT/Applications" ]; then
+  hdiutil detach "$DMG_MNT" -force >/dev/null 2>&1 || true
+  echo "error: DMG verification failed (missing ${APP_NAME}.app or Applications symlink)" >&2
+  exit 1
+fi
+/usr/bin/codesign --verify --deep --strict "$DMG_MNT/${APP_NAME}.app"
+hdiutil detach "$DMG_MNT" >/dev/null || hdiutil detach "$DMG_MNT" -force >/dev/null
 
 if [ -n "$SIGN_IDENTITY" ] && [ "$SIGN_IDENTITY" != "-" ]; then
   echo "==> Signing $DMG_NAME..."

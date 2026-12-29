@@ -401,7 +401,6 @@ int32_t shield_reset_screen_permission(void) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
             shield_run_tccutil_reset("com.abdullah.mango");
-            shield_run_tccutil_reset("com.abdullah.noramlmanga");
             (void)CGRequestScreenCaptureAccess();
             (void)shield_open_screen_settings();
             shield_action_push(SHIELD_ACTION_APP_ACTIVATED);

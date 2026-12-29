@@ -2998,8 +2998,7 @@ static void mango_update_active_app(NSRunningApplication *app) {
     (void)mango_copy_cstr(name ? name.UTF8String : "", g_active_app_name, sizeof(g_active_app_name));
     (void)mango_copy_cstr(bid  ? bid.UTF8String  : "", g_active_bundle_id, sizeof(g_active_bundle_id));
     if (bid && bid.length > 0u &&
-        ![bid isEqualToString:@"com.abdullah.mango"] &&
-        ![bid isEqualToString:@"com.abdullah.noramlmanga"]) {
+        ![bid isEqualToString:@"com.abdullah.mango"]) {
         (void)mango_copy_cstr(name ? name.UTF8String : "", g_last_ext_app_name, sizeof(g_last_ext_app_name));
         (void)mango_copy_cstr(bid.UTF8String, g_last_ext_bundle_id, sizeof(g_last_ext_bundle_id));
     }

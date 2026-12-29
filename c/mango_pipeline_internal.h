@@ -6,17 +6,25 @@
 #include "ort_shim.h"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <math.h>
-#include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <time.h>
-#include <unistd.h>
+
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#else
+#  include <fcntl.h>
+#  include <pthread.h>
+#  include <time.h>
+#  include <unistd.h>
+#endif
 
 /* ============================================================================
  * Internal Constants & Types
@@ -121,9 +129,19 @@ static inline int32_t mango_clampi(int32_t v, int32_t lo, int32_t hi) {
 }
 
 static inline uint64_t mango_now_ns(void) {
+#ifdef _WIN32
+    LARGE_INTEGER freq, counter;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&counter);
+    if (freq.QuadPart <= 0) return 0uLL;
+    uint64_t sec = (uint64_t)(counter.QuadPart / freq.QuadPart);
+    uint64_t rem = (uint64_t)(counter.QuadPart % freq.QuadPart);
+    return sec * 1000000000uLL + (rem * 1000000000uLL) / (uint64_t)freq.QuadPart;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000uLL + (uint64_t)ts.tv_nsec;
+#endif
 }
 
 static inline double mango_now_ms(void) {
@@ -221,6 +239,10 @@ static inline void mango_wake_pipe_init_empty(MangoWakePipe *p) {
 }
 
 static inline int32_t mango_wake_pipe_open(MangoWakePipe *p) {
+#ifdef _WIN32
+    (void)p;
+    return 0;
+#else
     int32_t existing = atomic_load_explicit(&p->read_fd, memory_order_acquire);
     if (existing >= 0) return 0;
 
@@ -237,13 +259,19 @@ static inline int32_t mango_wake_pipe_open(MangoWakePipe *p) {
     atomic_store_explicit(&p->read_fd,  fds[0], memory_order_release);
     atomic_store_explicit(&p->write_fd, fds[1], memory_order_release);
     return 0;
+#endif
 }
 
 static inline void mango_wake_pipe_close(MangoWakePipe *p) {
+#ifdef _WIN32
+    atomic_store_explicit(&p->write_fd, -1, memory_order_release);
+    atomic_store_explicit(&p->read_fd,  -1, memory_order_release);
+#else
     int32_t wfd = atomic_exchange_explicit(&p->write_fd, -1, memory_order_acq_rel);
     int32_t rfd = atomic_exchange_explicit(&p->read_fd,  -1, memory_order_acq_rel);
     if (wfd >= 0) (void)close(wfd);
     if (rfd >= 0) (void)close(rfd);
+#endif
 }
 
 static inline int32_t mango_wake_pipe_get_fd(const MangoWakePipe *p) {
@@ -251,6 +279,9 @@ static inline int32_t mango_wake_pipe_get_fd(const MangoWakePipe *p) {
 }
 
 static inline void mango_wake_pipe_notify(const MangoWakePipe *p) {
+#ifdef _WIN32
+    (void)p;
+#else
     int32_t wfd = atomic_load_explicit(&p->write_fd, memory_order_acquire);
     if (wfd < 0) return;
     uint8_t b = 1u;
@@ -260,9 +291,13 @@ static inline void mango_wake_pipe_notify(const MangoWakePipe *p) {
         if (errno == EINTR) continue;
         break; /* EAGAIN/EWOULDBLOCK means byte already queued; EBADF on shutdown */
     }
+#endif
 }
 
 static inline void mango_wake_pipe_drain(const MangoWakePipe *p) {
+#ifdef _WIN32
+    (void)p;
+#else
     int32_t rfd = atomic_load_explicit(&p->read_fd, memory_order_acquire);
     if (rfd < 0) return;
     uint8_t sink[64];
@@ -272,6 +307,7 @@ static inline void mango_wake_pipe_drain(const MangoWakePipe *p) {
         if (n < 0 && errno == EINTR) continue;
         break;
     }
+#endif
 }
 
 /* ============================================================================
@@ -353,8 +389,14 @@ static inline void mango_workspace_destroy(MangoInferWorkspace *ws) {
  * ============================================================================ */
 
 static inline int mango_file_exists(const char *path) {
+    if (!path || path[0] == '\0') return 0;
+#ifdef _WIN32
+    struct _stat st;
+    return (_stat(path, &st) == 0 && (st.st_mode & _S_IFREG) != 0) ? 1 : 0;
+#else
     struct stat st;
-    return (path && path[0] != '\0' && stat(path, &st) == 0 && S_ISREG(st.st_mode)) ? 1 : 0;
+    return (stat(path, &st) == 0 && S_ISREG(st.st_mode)) ? 1 : 0;
+#endif
 }
 
 /* Optional direct CoreML MLModel backend on macOS (zero ORT Malloc weight copy, -65 MB RAM!).
@@ -445,21 +487,30 @@ static inline int32_t mango_resolve_models_dir(const char *models_dir, char *out
         return 0;
     }
     const char *env = getenv("MANGO_MODELS");
-    if (!env || !env[0]) env = getenv("NORAMLMANGA_MODELS");
     if (env && env[0]) {
         size_t len = strlen(env);
         if (len >= cap) return -1;
         memcpy(out, env, len + 1u);
         return 0;
     }
+    const char *xdg_cache = getenv("XDG_CACHE_HOME");
+    if (xdg_cache && xdg_cache[0]) {
+        int n = snprintf(out, cap, "%s/mango/models", xdg_cache);
+        if (n > 0 && (size_t)n < cap) return 0;
+    }
+#ifdef _WIN32
+    const char *local_app = getenv("LOCALAPPDATA");
+    if (local_app && local_app[0]) {
+        int n = snprintf(out, cap, "%s/mango/models", local_app);
+        if (n > 0 && (size_t)n < cap) return 0;
+    }
+#endif
     const char *home = getenv("HOME");
+#ifdef _WIN32
+    if (!home || !home[0]) home = getenv("USERPROFILE");
+#endif
     if (home && home[0]) {
         int n = snprintf(out, cap, "%s/.cache/mango/models", home);
-        if (n > 0 && (size_t)n < cap) {
-            struct stat st;
-            if (stat(out, &st) == 0 && S_ISDIR(st.st_mode)) return 0;
-        }
-        n = snprintf(out, cap, "%s/.cache/noramlmanga/models", home);
         if (n > 0 && (size_t)n < cap) return 0;
     }
     return -1;

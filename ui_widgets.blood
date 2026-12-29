@@ -1,4 +1,4 @@
-namespace noramlmanga
+namespace mango
 
 @derive(Copy, Eq)
 pub enum UiButtonKind {

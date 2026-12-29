@@ -82,7 +82,7 @@ while IFS= read -r line; do
     EXISTING+=("$line")
   fi
 done < <(security list-keychains -d user)
-security list-keychains -d user -s "${EXISTING[@]}" "$KC"
+security list-keychains -d user -s ${EXISTING[@]+"${EXISTING[@]}"} "$KC"
 
 CERT_SHA1="$(/usr/bin/openssl x509 -in "$TMP/cert.pem" -noout -fingerprint -sha1 \
   | sed 's/.*=//;s/://g')"

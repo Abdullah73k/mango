@@ -27,8 +27,13 @@ if [ "$(uname -s)" = "Darwin" ]; then
             clang -fsyntax-only -Wall -Wextra -Werror -Wdeprecated-declarations -std=c17 -Ic -I/opt/homebrew/include "$f"
         fi
     done
+elif [ "$(uname -s)" = "Linux" ]; then
+    for f in c/shield_linux.c c/mango_engine_linux.c c/updater_linux.c c/ort_shim.c c/fast_prep.c c/scroll_tracker.c; do
+        echo "    clang -fsyntax-only $f"
+        clang -fsyntax-only -Wall -Wextra -Werror -std=c17 -Ic -I/usr/local/include "$f"
+    done
 else
-    echo "    skipped (non-Darwin host)"
+    echo "    skipped (unsupported host)"
 fi
 
 echo "==> [5/5] hardcoded /Users/ path check"

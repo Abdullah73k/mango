@@ -31,7 +31,7 @@
 #include "mango_engine.h"
 #include "updater.h"
 
-#define MANGO_DEFAULT_UPDATE_REPO "Abdullah73k/noramlmanga"
+#define MANGO_DEFAULT_UPDATE_REPO "Abdullah73k/mango"
 #define MANGO_PREVIOUS_BASENAME   ".Mango.app.previous"
 #define MANGO_STAGE_PREFIX        ".Mango.app.update-"
 #define MANGO_STAGE_PREFIX_ALT    ".Mango-update-"

@@ -1,4 +1,4 @@
-namespace noramlmanga
+namespace mango
 
 /// Normalize Stage-0 gatekeeper output:
 ///   - 3-class `deepghs/anime_rating` (`[safe, r15, r18]`): `risk = 1.0 - safe` (`r15 + r18`)

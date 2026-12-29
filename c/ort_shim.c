@@ -1,13 +1,30 @@
 #include "ort_shim.h"
 
 #include <errno.h>
-#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 
-#include <onnxruntime/onnxruntime_c_api.h>
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#  include <direct.h>
+#else
+#  include <pthread.h>
+#  include <sys/stat.h>
+#endif
+
+#if defined(__has_include)
+#  if __has_include(<onnxruntime/onnxruntime_c_api.h>)
+#    include <onnxruntime/onnxruntime_c_api.h>
+#  else
+#    include <onnxruntime_c_api.h>
+#  endif
+#else
+#  include <onnxruntime_c_api.h>
+#endif
 
 /*
  * Mango ONNX Runtime C Shim (v0.3)
@@ -35,7 +52,15 @@ typedef struct {
     int32_t            active_mode;
 } OrtShimSession;
 
+#ifdef _WIN32
+static SRWLOCK         g_env_mu     = SRWLOCK_INIT;
+#define ORT_ENV_LOCK()   AcquireSRWLockExclusive(&g_env_mu)
+#define ORT_ENV_UNLOCK() ReleaseSRWLockExclusive(&g_env_mu)
+#else
 static pthread_mutex_t g_env_mu     = PTHREAD_MUTEX_INITIALIZER;
+#define ORT_ENV_LOCK()   pthread_mutex_lock(&g_env_mu)
+#define ORT_ENV_UNLOCK() pthread_mutex_unlock(&g_env_mu)
+#endif
 static OrtEnv         *g_shared_env = NULL;
 static uint64_t        g_env_refs   = 0u;
 
@@ -51,13 +76,13 @@ static void release_status(const OrtApi *api, OrtStatus *st) {
 
 static OrtEnv *acquire_shared_env(const OrtApi *api) {
     if (!api) return NULL;
-    pthread_mutex_lock(&g_env_mu);
+    ORT_ENV_LOCK();
     if (!g_shared_env) {
         OrtEnv *created = NULL;
         OrtStatus *st = api->CreateEnv(ORT_LOGGING_LEVEL_ERROR, "mango", &created);
         if (st || !created) {
             release_status(api, st);
-            pthread_mutex_unlock(&g_env_mu);
+            ORT_ENV_UNLOCK();
             return NULL;
         }
         g_shared_env = created;
@@ -65,13 +90,13 @@ static OrtEnv *acquire_shared_env(const OrtApi *api) {
     }
     g_env_refs++;
     OrtEnv *env = g_shared_env;
-    pthread_mutex_unlock(&g_env_mu);
+    ORT_ENV_UNLOCK();
     return env;
 }
 
 static void release_shared_env(const OrtApi *api) {
     if (!api) return;
-    pthread_mutex_lock(&g_env_mu);
+    ORT_ENV_LOCK();
     if (g_env_refs > 0u) {
         g_env_refs--;
         if (g_env_refs == 0u && g_shared_env) {
@@ -79,7 +104,7 @@ static void release_shared_env(const OrtApi *api) {
             g_shared_env = NULL;
         }
     }
-    pthread_mutex_unlock(&g_env_mu);
+    ORT_ENV_UNLOCK();
 }
 
 static void ensure_dir_recursive(const char *path) {
@@ -89,13 +114,41 @@ static void ensure_dir_recursive(const char *path) {
     char buf[1024];
     memcpy(buf, path, len + 1u);
     for (size_t i = 1u; i < len; i++) {
-        if (buf[i] == '/') {
+        if (buf[i] == '/' || buf[i] == '\\') {
+            char saved = buf[i];
             buf[i] = '\0';
+#ifdef _WIN32
+            (void)_mkdir(buf);
+#else
             (void)mkdir(buf, 0755);
-            buf[i] = '/';
+#endif
+            buf[i] = saved;
         }
     }
+#ifdef _WIN32
+    (void)_mkdir(buf);
+#else
     (void)mkdir(buf, 0755);
+#endif
+}
+
+static OrtStatus *ort_create_session_utf8(
+    const OrtApi *api,
+    const OrtEnv *env,
+    const char *model_path,
+    const OrtSessionOptions *opts,
+    OrtSession **out_session
+) {
+#ifdef _WIN32
+    wchar_t wpath[1024];
+    int wn = MultiByteToWideChar(CP_UTF8, 0, model_path, -1, wpath, 1024);
+    if (wn <= 0) {
+        return api->CreateStatus(ORT_INVALID_ARGUMENT, "invalid UTF-8 model path");
+    }
+    return api->CreateSession(env, wpath, opts, out_session);
+#else
+    return api->CreateSession(env, model_path, opts, out_session);
+#endif
 }
 
 static OrtSessionOptions *build_session_options(
@@ -203,7 +256,7 @@ uint64_t ort_shim_open_ex(
         return 0u;
     }
 
-    OrtStatus *st = api->CreateSession(s->env, model_path, s->opts, &s->session);
+    OrtStatus *st = ort_create_session_utf8(api, s->env, model_path, s->opts, &s->session);
     if (st && s->active_mode != 0) {
         /* If CoreML session creation fails on an incompatible model, fall back to clean CPU EP */
         release_status(api, st);
@@ -214,7 +267,7 @@ uint64_t ort_shim_open_ex(
             free(s);
             return 0u;
         }
-        st = api->CreateSession(s->env, model_path, s->opts, &s->session);
+        st = ort_create_session_utf8(api, s->env, model_path, s->opts, &s->session);
     }
     if (st || !s->session) {
         release_status(api, st);
