@@ -305,7 +305,9 @@ jobs:
         shell: pwsh
         run: |
           $dest = Join-Path $HOME "blood-toolchain"
-          Add-Content -Path $env:GITHUB_PATH -Value $dest
+          $bloodExe = Get-ChildItem -Path $dest -Recurse -Filter "blood.exe" | Select-Object -First 1
+          if (-not $bloodExe) { throw "blood.exe not found under $dest" }
+          Add-Content -Path $env:GITHUB_PATH -Value $bloodExe.DirectoryName
           $llvmBin = "C:\Program Files\LLVM\bin"
           if (Test-Path $llvmBin) {
             Add-Content -Path $env:GITHUB_PATH -Value $llvmBin

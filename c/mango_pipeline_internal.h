@@ -1,6 +1,10 @@
 #ifndef MANGO_PIPELINE_INTERNAL_H
 #define MANGO_PIPELINE_INTERNAL_H
 
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include "mango_engine.h"
 #include "fast_prep.h"
 #include "ort_shim.h"
