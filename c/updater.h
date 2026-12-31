@@ -35,7 +35,7 @@ enum {
  * Starts an asynchronous background check against GitHub Releases:
  *   GET https://api.github.com/repos/<repo_slug>/releases/latest
  *
- * - `current_version`: e.g. "0.3.0". If NULL/empty, uses CFBundleShortVersionString.
+ * - `current_version`: e.g. "0.4.0". If NULL/empty, uses CFBundleShortVersionString.
  * - `repo_slug`: e.g. "Abdullah73k/mango". If NULL/empty, checks
  *   $MANGO_UPDATE_REPO and falls back to "Abdullah73k/mango".
  *

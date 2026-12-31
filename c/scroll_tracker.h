@@ -9,6 +9,7 @@ extern "C" {
 
 #define SCROLL_MAX_EXPLICIT_BOXES 64u
 #define SCROLL_MAX_SHIELD_BOXES   128u
+#define SCROLL_MAX_WORLD_BOXES    256u
 #define SCROLL_RING_SIZE          128u /* Power of 2 */
 
 typedef enum ScrollTriggerReason {
@@ -19,6 +20,16 @@ typedef enum ScrollTriggerReason {
     SCROLL_TRIGGER_SETTLE       = 4
 } ScrollTriggerReason;
 
+typedef enum ScrollApplyMode {
+    SCROLL_APPLY_ADDITIVE                = 0, /* Merge/add only; NEVER delete existing boxes (Phase 1 when Phase 2 follows) */
+    SCROLL_APPLY_MIDSCROLL_FULL          = 1, /* Mid-scroll shallow Pass 1 + shields; NEVER drops verified_deep boxes */
+    SCROLL_APPLY_MIDSCROLL_NOSHIELD      = 2, /* Mid-scroll shallow Pass 1, shields skipped (preserve translated shields) */
+    SCROLL_APPLY_SETTLE_DEEP             = 3, /* Complete uncancelled Deep Pass 2 + shields: marks verified_deep=1 & reconciles */
+    SCROLL_APPLY_SETTLE_DEEP_NOSHIELD    = 4, /* Complete uncancelled Deep Pass 2 / safe-gate clear, shields skipped */
+    SCROLL_APPLY_SETTLE_SHALLOW          = 5, /* Settle Pass 1 without Deep Pass 2 (low-risk page): prunes unverified shallow boxes */
+    SCROLL_APPLY_SETTLE_SHALLOW_NOSHIELD = 6  /* Same as 5, shields skipped */
+} ScrollApplyMode;
+
 typedef struct ScrollBox {
     float   x1;
     float   y1;
@@ -26,8 +37,22 @@ typedef struct ScrollBox {
     float   y2;
     float   conf;
     int32_t kind;
-    int32_t grace_left; /* Internal hysteresis counter */
+    int32_t grace_left;    /* Internal hysteresis counter */
+    int32_t verified_deep; /* 1 if confirmed by full Deep Pass 2 (never dropped by shallow Pass 1!) */
 } ScrollBox;
+
+typedef struct ScrollWorldBox {
+    float    wx1;           /* World-space x1 = screen_x1 - cum_dx */
+    float    wy1;           /* World-space y1 = screen_y1 - cum_dy */
+    float    wx2;           /* World-space x2 = screen_x2 - cum_dx */
+    float    wy2;           /* World-space y2 = screen_y2 - cum_dy */
+    float    conf;
+    int32_t  kind;
+    int32_t  verified_deep; /* 1 if confirmed by full Deep Pass 2 */
+    int32_t  seen_count;    /* Number of scans confirming this region */
+    int32_t  deep_miss_cnt; /* Consecutive full Deep Pass 2 misses while fully in interior */
+    uint64_t last_seen_seq;
+} ScrollWorldBox;
 
 typedef struct ScrollEstimate {
     float   anchor_dx;      /* Shift from anchor keyframe (px; scrolling down -> negative dy) */
@@ -73,10 +98,20 @@ typedef struct ScrollBoxState {
     ScrollBox shield_boxes[SCROLL_MAX_SHIELD_BOXES];
     uint32_t  shield_count;
 
+    /* World-space persistent blur memory (cleared ONLY on scene_cut / init) */
+    ScrollWorldBox world_boxes[SCROLL_MAX_WORLD_BOXES];
+    uint32_t       world_count;
+    int32_t        rehydrated_on_frame; /* 1 if last scroll_state_on_frame re-entered >=1 world box */
+
     float     cum_dx;
     float     cum_dy;
     float     accum_dx_since_scan;
     float     accum_dy_since_scan;
+    float     last_deep_settle_dx;
+    float     last_deep_settle_dy;
+    int32_t   has_settled_deep;
+    uint64_t  last_frame_seq;
+
     float     vx_px_s;
     float     vy_px_s;
     float     ax_px_s2;
@@ -163,6 +198,16 @@ ScrollTriggerReason scroll_state_on_frame(
 
 /* Mark that an ONNX scan was dispatched for the current accumulated scroll offset. */
 void scroll_state_mark_scan_dispatched(ScrollBoxState *st, ScrollTriggerReason reason);
+
+/* Returns 1 if at least one active explicit box is deep-verified on the current cut_epoch. */
+int32_t scroll_state_has_active_deep_boxes(const ScrollBoxState *st);
+
+/*
+ * Returns 1 if the current viewport genuinely needs a post-scroll settle scan
+ * (suppresses pointless redundant settle scans after tiny < 16 px micro-scrolls
+ * when a Deep Pass 2 already settled at nearly the same position).
+ */
+int32_t scroll_state_needs_settle_scan(const ScrollBoxState *st);
 
 /*
  * Merge asynchronously completed ANE ONNX detections from snapshot_frame_seq into live boxes.

@@ -297,7 +297,7 @@ static NSString *upd_resolve_current_version(const char *override_ver) {
     if ([plist_ver isKindOfClass:[NSString class]] && plist_ver.length > 0) {
         return upd_strip_v_prefix(plist_ver);
     }
-    return @"0.3.0";
+    return @"0.4.0";
 }
 
 static NSString *upd_resolve_repo_slug(const char *override_repo) {
@@ -511,7 +511,7 @@ static bool upd_verify_and_swap(
     NSString *installed_app
 ) {
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSString *ua = [NSString stringWithFormat:@"Mango/%@", current_ver ?: @"0.3.0"];
+    NSString *ua = [NSString stringWithFormat:@"Mango/%@", current_ver ?: @"0.4.0"];
 
     upd_set_state(MANGO_UPD_VERIFYING, 100, target_ver.UTF8String, "Verifying update...");
 
@@ -950,7 +950,7 @@ void mango_updater_download_and_install(void) {
         NSString *asset_name = [g_asset_name copy];
         NSString *checksums_url_str = [g_checksums_url copy];
         NSString *target_ver = [NSString stringWithUTF8String:g_latest_ver];
-        NSString *cur_ver = g_current_ver[0] ? [NSString stringWithUTF8String:g_current_ver] : @"0.3.0";
+        NSString *cur_ver = g_current_ver[0] ? [NSString stringWithUTF8String:g_current_ver] : @"0.4.0";
         g_in_flight = true;
         pthread_mutex_unlock(&g_mu);
 

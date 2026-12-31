@@ -1,10 +1,11 @@
 namespace mango
 
-priv const MANGO_VERSION: str = "0.3.0"
+pub const MANGO_VERSION: str = "0.4.0"
 priv const MANGO_UPDATE_REPO: str = "Abdullah73k/mango"
 priv const TOAST_DURATION_NS: u64 = 3_000_000_000u64
 priv const PERM_STALE_DELAY_NS: u64 = 2_000_000_000u64
 priv const PERM_WATCH_INTERVAL_NS: u64 = 2_000_000_000u64
+priv const AUTO_UPDATE_INTERVAL_NS: u64 = 43_200_000_000_000u64 // 12 hours
 priv const CONFIG_DEBOUNCE_NS: u64 = 250_000_000u64
 
 @derive(std.Json)
@@ -77,6 +78,9 @@ pub fn build_app_shell(s: UiAppState, mut sh: ui.app.Shell<WinId, AppMsg>) {
         }
     } else {
         sh.on_quit(AppMsg.Quit)
+        if s.wake_fd >= 0i32 {
+            sh.fd(s.wake_fd, AppMsg.TrayWake)
+        }
     }
 }
 
@@ -306,10 +310,17 @@ pub fn update_app_state(mut s: UiAppState, move msg: AppMsg, mut cmds: ui.Cmds<A
             set_toast(mut s, "Reloading models…")
         }
         .CheckForUpdates => {
+            s.upd_silent_check = false
+            s.upd_banner_dismissed = false
             s.pending_check_updates = true
         }
         .InstallUpdate => {
+            s.upd_silent_check = false
+            s.upd_banner_dismissed = false
             s.pending_install_update = true
+        }
+        .DismissUpdateBanner => {
+            s.upd_banner_dismissed = true
         }
         .IgnoreFrontmostApp => {
             let target = if !s.active_bundle_id.is_empty() { s.active_bundle_id.clone() } else { s.active_app_name.clone() }
@@ -619,8 +630,10 @@ priv fn refresh_telemetry_and_tray(
     mut s: UiAppState,
     mut last_tray_active: i32,
     mut last_tray_paused: i32,
-    mut last_tray_regs: u64
-) needs { EngineSys, ShieldSys, UpdaterSys } {
+    mut last_tray_regs: u64,
+    mut last_tray_upd_ver: str,
+    mut last_tray_upd_ready: bool
+) -> bool needs { EngineSys, ShieldSys, UpdaterSys } {
     let now_ns = std.perf.now_ns()
     if s.paused_until_ns > 0u64 && now_ns >= s.paused_until_ns {
         s.paused_until_ns = 0u64
@@ -651,11 +664,61 @@ priv fn refresh_telemetry_and_tray(
     let (err_code, err_msg) = mango_read_last_error()
     s.stream_error = if err_code != 0i32 && !err_msg.is_empty() { move err_msg } else { "" }
 
+    let prev_upd_state = s.upd_state
+    let prev_upd_prog = s.upd_progress
     let upd = mango_poll_updater()
-    s.upd_state = upd.state
-    s.upd_progress = upd.progress
-    s.upd_version = move upd.version
-    s.upd_message = move upd.message
+    if s.upd_silent_check {
+        if upd.state == UPD_AVAILABLE || upd.state == UPD_READY_TO_RESTART {
+            s.upd_silent_check = false
+            s.upd_state = upd.state
+            s.upd_progress = upd.progress
+            s.upd_version = move upd.version
+            s.upd_message = move upd.message
+        } else if upd.state == UPD_ERROR || upd.state == UPD_UP_TO_DATE {
+            s.upd_silent_check = false
+            s.upd_state = UPD_IDLE
+            s.upd_progress = 0i32
+            s.upd_version = ""
+            s.upd_message = ""
+        } else if upd.state == UPD_CHECKING {
+            // Stay calm in the UI during a silent background check.
+            s.upd_state = UPD_IDLE
+            s.upd_progress = 0i32
+        } else {
+            s.upd_state = upd.state
+            s.upd_progress = upd.progress
+            s.upd_version = move upd.version
+            s.upd_message = move upd.message
+        }
+    } else {
+        s.upd_state = upd.state
+        s.upd_progress = upd.progress
+        s.upd_version = move upd.version
+        s.upd_message = move upd.message
+    }
+
+    let ui_changed = (s.upd_state != prev_upd_state) || (s.upd_progress != prev_upd_prog)
+
+    if s.upd_state == UPD_AVAILABLE && !s.upd_version.is_empty() && s.upd_version != s.upd_notified_ver {
+        s.upd_notified_ver = s.upd_version.clone()
+        s.upd_banner_dismissed = false
+        set_toast(mut s, "Mango v${s.upd_version} is available")
+    } else if s.upd_state == UPD_READY_TO_RESTART && prev_upd_state != UPD_READY_TO_RESTART {
+        s.upd_banner_dismissed = false
+        set_toast(mut s, "Update ready — restart Mango")
+    }
+
+    let tray_upd_ver = if s.upd_state == UPD_AVAILABLE || s.upd_state == UPD_READY_TO_RESTART {
+        if s.upd_version.is_empty() { "new" } else { s.upd_version.clone() }
+    } else {
+        ""
+    }
+    let tray_upd_ready = s.upd_state == UPD_READY_TO_RESTART
+    if tray_upd_ver != last_tray_upd_ver || tray_upd_ready != last_tray_upd_ready {
+        last_tray_upd_ver = tray_upd_ver.clone()
+        last_tray_upd_ready = tray_upd_ready
+        shield_tray_notify_update(tray_upd_ver, tray_upd_ready)
+    }
 
     let paused = is_shield_paused(s, now_ns)
     let active_i: i32 = if s.config.protection.enabled && !paused && s.perm_state == PERM_STATE_ALLOWED && s.engine_models_ready && s.engine_stream_running {
@@ -672,6 +735,7 @@ priv fn refresh_telemetry_and_tray(
     }
 
     publish_live_status(s, paused)
+    ui_changed
 }
 
 /// Launch the native cross-platform Blood desktop application (`Mango.app`).
@@ -732,9 +796,24 @@ pub fn run_desktop_app() -> u8 needs { OrtSys, ShieldSys, EngineSys, UpdaterSys,
     let last_tray_active: i32 = -1i32
     let last_tray_paused: i32 = -1i32
     let last_tray_regs: u64 = 999999999u64
+    let last_tray_upd_ver: str = ""
+    let last_tray_upd_ready: bool = false
     let last_perm_probe_ns: u64 = std.perf.now_ns()
+    let last_upd_check_ns: u64 = 0u64
+    let auto_update_disabled = (std.sys.Env.var("MANGO_DISABLE_AUTO_UPDATE") ?? "") == "1"
     let config_dirty_since_ns: u64 = 0u64
-    refresh_telemetry_and_tray(mut s, mut last_tray_active, mut last_tray_paused, mut last_tray_regs)
+    let _ = refresh_telemetry_and_tray(
+        mut s, mut last_tray_active, mut last_tray_paused, mut last_tray_regs,
+        mut last_tray_upd_ver, mut last_tray_upd_ready
+    )
+
+    // Quietly check GitHub Releases in the background on startup so users get notified automatically.
+    if !auto_update_disabled {
+        s.upd_silent_check = true
+        last_upd_check_ns = std.perf.now_ns()
+        let repo = std.sys.Env.var("MANGO_UPDATE_REPO") ?? MANGO_UPDATE_REPO
+        mango_updater_start_check(MANGO_VERSION, repo)
+    }
 
     while r.next(mut s, build_app_shell, draw_app_main, update_app_state) {
         let now_ns = std.perf.now_ns()
@@ -791,6 +870,12 @@ pub fn run_desktop_app() -> u8 needs { OrtSys, ShieldSys, EngineSys, UpdaterSys,
             if act == TRAY_ACTION_NONE { break }
             if act == TRAY_ACTION_OPEN_WINDOW {
                 s.window_visible = true
+                ShieldSys.activate_app()
+                r.invalidate(WinId.Main)
+            } else if act == TRAY_ACTION_OPEN_UPDATES {
+                s.window_visible = true
+                s.tab = .AppsSystem
+                s.upd_banner_dismissed = false
                 ShieldSys.activate_app()
                 r.invalidate(WinId.Main)
             } else if act == TRAY_ACTION_HIDE_WINDOW {
@@ -906,9 +991,19 @@ pub fn run_desktop_app() -> u8 needs { OrtSys, ShieldSys, EngineSys, UpdaterSys,
         }
         if s.pending_check_updates {
             s.pending_check_updates = false
+            last_upd_check_ns = now_ns
             let repo = std.sys.Env.var("MANGO_UPDATE_REPO") ?? MANGO_UPDATE_REPO
             mango_updater_start_check(MANGO_VERSION, repo)
             r.invalidate(WinId.Main)
+        }
+        if !auto_update_disabled &&
+           last_upd_check_ns > 0u64 &&
+           now_ns >= last_upd_check_ns + AUTO_UPDATE_INTERVAL_NS &&
+           (s.upd_state == UPD_IDLE || s.upd_state == UPD_UP_TO_DATE || s.upd_state == UPD_ERROR) {
+            last_upd_check_ns = now_ns
+            s.upd_silent_check = true
+            let repo = std.sys.Env.var("MANGO_UPDATE_REPO") ?? MANGO_UPDATE_REPO
+            mango_updater_start_check(MANGO_VERSION, repo)
         }
         if s.pending_install_update {
             s.pending_install_update = false
@@ -1043,7 +1138,13 @@ pub fn run_desktop_app() -> u8 needs { OrtSys, ShieldSys, EngineSys, UpdaterSys,
             }
         }
 
-        refresh_telemetry_and_tray(mut s, mut last_tray_active, mut last_tray_paused, mut last_tray_regs)
+        let upd_changed = refresh_telemetry_and_tray(
+            mut s, mut last_tray_active, mut last_tray_paused, mut last_tray_regs,
+            mut last_tray_upd_ver, mut last_tray_upd_ready
+        )
+        if upd_changed && s.window_visible {
+            r.invalidate(WinId.Main)
+        }
     }
 
     if s.dirty_config {
@@ -1156,6 +1257,23 @@ pub fn run_ui_qa_render(out_dir: str) -> u8 needs { OrtSys, ui.WindowHost, std.s
     let f_perm = ui.lint_layout(scene, ui.LayoutLintConfig.strict())
     total_lint += f_perm.len()
     write_qa_out("qa-render 08_mango_needs_restart_dark.png saved=${ok_perm} lint_findings=${f_perm.len()}\n")
+
+    // Update-available banner state (dark)
+    s.perm_state = PERM_STATE_ALLOWED
+    s.screen_permission = true
+    s.engine_stream_running = true
+    s.upd_state = UPD_AVAILABLE
+    s.upd_version = "0.4.1"
+    s.upd_banner_dismissed = false
+    s.tab = .LiveShield
+    scene.invalidate()
+    let kind_upd = scene.step_host_with(s, mut win) { st, mut v => draw_app_main(WinId.Main, st, mut v) }
+    let _ = win.present_offscreen(mut scene, kind_upd, false)
+    let p_upd = std.path.join(out_dir, "09_mango_update_banner_dark.png")
+    let ok_upd = win.screenshot(p_upd)
+    let f_upd = ui.lint_layout(scene, ui.LayoutLintConfig.strict())
+    total_lint += f_upd.len()
+    write_qa_out("qa-render 09_mango_update_banner_dark.png saved=${ok_upd} lint_findings=${f_upd.len()}\n")
 
     write_qa_out("qa-render complete: total_lint_findings=${total_lint}\n")
     0u8

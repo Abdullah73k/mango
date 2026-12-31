@@ -53,7 +53,7 @@ void mango_updater_check(const char *current_version, const char *repo_slug) {
     upd_linux_set(
         MANGO_UPD_ERROR,
         0,
-        (current_version && current_version[0] != '\0') ? current_version : "0.3.0",
+        (current_version && current_version[0] != '\0') ? current_version : "0.4.0",
         "Download the latest Linux package from GitHub Releases"
     );
 }

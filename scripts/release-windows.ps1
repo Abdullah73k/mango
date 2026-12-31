@@ -18,7 +18,7 @@ $OutDir = (Resolve-Path $OutDir).Path
 
 $pkgText = Get-Content -Raw (Join-Path $Root "package.blood")
 $verMatch = [regex]::Match($pkgText, '(?m)^\s*version:\s*"([^"]+)"')
-$Version = if ($env:MANGO_VERSION) { $env:MANGO_VERSION } elseif ($verMatch.Success) { $verMatch.Groups[1].Value } else { "0.3.0" }
+$Version = if ($env:MANGO_VERSION) { $env:MANGO_VERSION } elseif ($verMatch.Success) { $verMatch.Groups[1].Value } else { "0.4.0" }
 
 $DistDir = Join-Path $Root "dist"
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null

@@ -16,12 +16,22 @@ priv fn has_chest_hit(dets: [DetBox]) -> bool {
     false
 }
 
-/// Full 100%-ANE Mango v0.3 cascade on a decoded manga page:
-///   Stage 0:  `anime_rating_mnv3_v1` (`1.16 ms` ANE) skips ~55–90% of safe pages immediately.
-///   Stage 1:  `booru_yolov11m_aa24` (`20.3 ms` ANE; shared 640² letterbox tensor with `nevermore` & `manga109`!)
-///             plus deep panel-crop fallback on high-risk pages (natively catches Berserk `007.jpg`).
-///   Stage 1B: `nevermore_v2_big_640` male-chest veto (`9.07 ms` ANE, ONLY when `boob`/`sideb` hit -> 0/155 SFW FPs!).
-///   Stage 2:  `marco_balloon_v8n_480` (`3.42 ms` ANE — 43× faster than `ogkalu`) + `manga109_yolo11n` (`3.98 ms` ANE).
+priv fn has_nonchest_hit(dets: [DetBox]) -> bool {
+    for i in 0..dets.len() {
+        if dets[i].kind == .Buttocks || dets[i].kind == .Crotch {
+            return true
+        }
+    }
+    false
+}
+
+/// Full 100%-ANE Mango v0.4 cascade on a decoded manga page (matching Live Shield):
+///   - Auto content-ROI detection on landscape captures + zero-ringing Tent resizer
+///   - Stage 0:  `anime_rating_mnv3_v1` gatekeeper
+///   - Stage 1:  `booru_yolov11m_aa24` (640² + dual-aspect 384x640 fallback + secondary harvest)
+///   - Stage 1B: `nevermore_v2_big_640` fixed male-chest veto + positive anatomy fusion
+///   - Pass 2:   Deep exhaustive sweep (90/270 rot + 2x2 overlapping tiles) on confirmed/high-risk pages
+///   - Stage 2:  `marco_balloon_v8n_480` + `manga109_yolo11n` shields + bubble/face FP veto
 pub fn process_page_image(
     models: OrtModels,
     img: image.Image,
@@ -29,8 +39,37 @@ pub fn process_page_image(
     decode_ms: u64
 ) -> ProcessResult needs { OrtSys } fails { PipelineError } {
     let cfg = config
+    let roi = detect_content_roi(img)
+    let wf = img.w.to_f32()
+    let hf = img.h.to_f32()
+
     let t_gate0 = std.perf.now_ns()
-    let gate = infer_gatekeeper(models.gate, models.gate_is_3class, img)?
+    let gate_rt = prep_yolo_tent_roi(img, roi.x, roi.y, roi.w, roi.h, 0i32, 384u32, 384u32, 1.0f32)
+    let gate = {
+        let in_len = gate_rt.data.len()
+        let out: Vec<f32> = Vec.filled(16, 0.0f32)
+        let out_cap = out.len()
+        let out_len: u64 = 0
+        let d0: i64 = 0
+        let d1: i64 = 0
+        let d2: i64 = 0
+        let rc = OrtSys.run_f32(
+            models.gate,
+            gate_rt.data.view_of(),
+            in_len,
+            1, 3, 384, 384,
+            mut out.view_of_mut(),
+            out_cap,
+            mut out_len,
+            mut d0,
+            mut d1,
+            mut d2
+        )
+        if rc != 0 {
+            fail PipelineError.Inference { stage: "gatekeeper", code: rc }
+        }
+        softmax_gate_rating(out.view_of()[0..out_len], models.gate_is_3class)
+    }
     let gate_ms = (std.perf.now_ns() - t_gate0) / 1_000_000
 
     let gate_passed = cfg.force_detect || gate.risk >= cfg.gate_thresh
@@ -61,22 +100,41 @@ pub fn process_page_image(
     }
 
     let t_det0 = std.perf.now_ns()
-    // Build 640x640 letterbox tensor ONCE and reuse across booru, nevermore, and manga109!
-    let lb640 = prep_yolo_letterbox(img, 640)
-    let wf = img.w.to_f32()
-    let hf = img.h.to_f32()
+    let delta = cfg.det_thresh - 0.45
+    let sec_thr = std.f32.clamp(0.27 + delta, 0.22, 0.48)
+    let is_full_roi = roi.x == 0u32 && roi.y == 0u32 && roi.w == img.w && roi.h == img.h
 
+    // Build 640x640 zero-ringing Tent ROI tensor once and reuse across booru + nevermore (+ manga109 when full ROI)
+    let rt640 = prep_yolo_tent_roi(img, roi.x, roi.y, roi.w, roi.h, 0i32, 640u32, 640u32, 114.0 / 255.0)
     let want_seinen = cfg.strict_seinen_fallback && gate.explicit >= 0.30 && gate.risk >= 0.70
-    let booru_out = infer_booru_from_letterbox(models.booru, lb640, wf, hf, cfg.det_thresh, cfg.parts, want_seinen)?
-    let explicit_all = booru_out.explicit
-    let seinen_fallback = booru_out.fallback
-    let lower_cues = booru_out.aux.lower_cues
-    let hips = booru_out.aux.hips
 
-    // Dual-aspect Stage 1 fallback (`aa24_640 -> aa24_384x640` when primary found 0 and risk >= 0.25):
-    // Catches dark cross-hatched `sprd`/`vsprd >= 0.30` (Berserk 007.jpg) and hip-confirmed full-body
-    // chests >= 0.35 (Berserk 090.jpg) with 0/402 SFW false positives — faster and cleaner than panel crops.
-    let m109_cached: Option<Vec<DetBox>> = .None
+    let explicit_all: Vec<DetBox> = []
+    let p1_sec: Vec<DetBox> = []
+    let lower_cues: Vec<Rect> = []
+    let hips: Vec<Rect> = []
+
+    if is_full_roi {
+        let lb640 = LetterboxTensor { data: rt640.data.clone(), scale: rt640.scale, dx: rt640.dx, dy: rt640.dy, size: 640u32 }
+        let booru_out = infer_booru_from_letterbox(models.booru, lb640, wf, hf, cfg.det_thresh, cfg.parts, want_seinen)?
+        explicit_all = move booru_out.explicit
+        lower_cues = move booru_out.aux.lower_cues
+        hips = move booru_out.aux.hips
+        if explicit_all.len() > 0 && sec_thr < cfg.det_thresh {
+            p1_sec = infer_booru_from_roi(models.booru, rt640, wf, hf, sec_thr, cfg.parts)?
+        }
+        if explicit_all.len() == 0 && want_seinen && booru_out.fallback.len() > 0 {
+            for i in 0..booru_out.fallback.len() {
+                explicit_all.push(booru_out.fallback[i])
+            }
+        }
+    } else {
+        explicit_all = infer_booru_from_roi(models.booru, rt640, wf, hf, cfg.det_thresh, cfg.parts)?
+        if explicit_all.len() > 0 && sec_thr < cfg.det_thresh {
+            p1_sec = infer_booru_from_roi(models.booru, rt640, wf, hf, sec_thr, cfg.parts)?
+        }
+    }
+
+    // Dual-aspect Stage 1 fallback (`aa24_640 -> aa24_384x640` when primary found 0 and risk >= 0.25)
     let page_area = wf * hf
     if explicit_all.len() == 0 && !cfg.fast_live && gate.risk >= 0.25 && models.booru_384 != 0u64 {
         let fb = infer_booru_384(models.booru_384, img, cfg.det_thresh, cfg.parts)?
@@ -99,20 +157,178 @@ pub fn process_page_image(
         }
     }
 
-    if explicit_all.len() == 0 && want_seinen && seinen_fallback.len() > 0 {
-        for i in 0..seinen_fallback.len() {
-            explicit_all.push(seinen_fallback[i])
+    // Stage 1B: Fixed male-chest veto + upright nevermore positive anatomy fusion
+    let had_p1 = explicit_all.len() > 0
+    let high_risk = gate.risk >= 0.55 && gate.explicit >= 0.22
+    let vetoed_count: u64 = 0u64
+    let male_chests: Vec<DetBox> = []
+    let fchecks: Vec<DetBox> = []
+
+    if models.nevermore != 0u64 && ((cfg.male_chest_veto && has_chest_hit(explicit_all.view_of())) || had_p1 || high_risk) {
+        let unconf_fbr: f32 = if gate.explicit >= 0.70 { 0.45 } else { 0.55 }
+        let fbr_t = if had_p1 { std.f32.clamp(0.32 + delta, 0.25, 0.50) } else { std.f32.clamp(unconf_fbr + delta, 0.40, 0.72) }
+        let nip_t = if had_p1 { std.f32.clamp(0.34 + delta, 0.25, 0.52) } else { std.f32.clamp(0.55 + delta, 0.45, 0.72) }
+        let oth_t = if had_p1 { std.f32.clamp(0.34 + delta, 0.28, 0.54) } else { std.f32.clamp(0.68 + delta, 0.58, 0.80) }
+        let nv = infer_nevermore_all_from_roi(models.nevermore, rt640, wf, hf, cfg.parts, fbr_t, nip_t, oth_t)?
+        male_chests = move nv.male_chests
+        fchecks = move nv.fchecks
+
+        let nonchest = has_nonchest_hit(explicit_all.view_of())
+        if cfg.male_chest_veto && male_chests.len() > 0 && explicit_all.len() > 0 {
+            let (filtered, n_v) = apply_male_chest_veto(move explicit_all, male_chests.view_of(), fchecks.view_of(), lower_cues.view_of(), nonchest)
+            explicit_all = move filtered
+            vetoed_count += n_v
+        }
+
+        // Merge Pass-1 secondary hits only if primary survived veto
+        if explicit_all.len() > 0 && p1_sec.len() > 0 {
+            let nc2 = has_nonchest_hit(explicit_all.view_of())
+            for i in 0..p1_sec.len() {
+                if !cfg.male_chest_veto ||
+                    !is_male_vetoed_booru(p1_sec[i], male_chests.view_of(), fchecks.view_of(), lower_cues.view_of(), nc2) {
+                    explicit_all.push(p1_sec[i])
+                }
+            }
+        }
+
+        // Fuse positive upright nevermore detections
+        let all_m_vetoed = had_p1 && explicit_all.len() == 0 && male_chests.len() > 0
+        let nc3 = has_nonchest_hit(explicit_all.view_of())
+        for i in 0..nv.explicit.len() {
+            let d = nv.explicit[i]
+            if all_m_vetoed && d.kind == .Breasts { continue }
+            if !cfg.male_chest_veto || !is_male_vetoed_nv(d, male_chests.view_of(), nc3) {
+                if explicit_all.len() == 0 && male_chests.len() > 0 && d.conf < 0.78 { continue }
+                explicit_all.push(d)
+            }
+        }
+    } else if explicit_all.len() > 0 && p1_sec.len() > 0 {
+        for i in 0..p1_sec.len() {
+            explicit_all.push(p1_sec[i])
         }
     }
 
-    // Stage 1B: Male-chest veto via `nevermore_v2_big_640` (with anatomical lower-body exemption)
-    let vetoed_count: u64 = 0u64
-    if cfg.male_chest_veto && models.nevermore != 0u64 && has_chest_hit(explicit_all.view_of()) {
-        let male_chests = infer_nevermore_male_chests(models.nevermore, lb640, wf, hf, 0.25)?
-        let (filtered, n_veto) = apply_male_chest_veto(move explicit_all, male_chests.view_of(), lower_cues.view_of(), 0.25)
-        explicit_all = move filtered
-        vetoed_count = n_veto
+    // Pass 2: Deep exhaustive sweep (90/270/180 rot + adaptive hybrid 3x2/2x2 tiles + edge hflip)
+    let all_vetoed_male = had_p1 && explicit_all.len() == 0 && male_chests.len() > 0
+    let confirmed = explicit_all.len() > 0
+    let run_deep = cfg.deep_panel_scan && !cfg.fast_live &&
+        (confirmed || (high_risk && (!all_vetoed_male || gate.explicit >= 0.70)))
+    let is_portrait = roi.h >= roi.w
+
+    if run_deep {
+        let nonchest = has_nonchest_hit(explicit_all.view_of())
+        let rot_conf_t = std.f32.clamp(0.36 + delta, 0.28, 0.54)
+        let rot_risk_t = std.f32.clamp(0.48 + delta, 0.38, 0.62)
+        let tile_conf_t = std.f32.clamp(0.25 + delta, 0.22, 0.46)
+        let tile_risk_t = std.f32.clamp(0.68 + delta, 0.40, 0.80)
+        let nv_tile_t = std.f32.clamp(0.30 + delta, 0.25, 0.48)
+
+        // 2A: 90 CCW, 270 CW, and 180 deg rotations of booru_aa24
+        let rots: [i32; 3] = [90i32, 270i32, 180i32]
+        for ri in 0..3u64 {
+            let rot = rots[ri]
+            let rtr = prep_yolo_tent_roi_ex(img, roi.x, roi.y, roi.w, roi.h, rot, false, 640u32, 640u32, 114.0 / 255.0)
+            let r_thr = if rot == 180i32 {
+                if confirmed { rot_conf_t } else { rot_risk_t + 0.08 }
+            } else {
+                if confirmed { rot_conf_t } else { rot_risk_t }
+            }
+            let rd = infer_booru_from_roi(models.booru, rtr, wf, hf, r_thr, cfg.parts)?
+            for i in 0..rd.len() {
+                if !cfg.male_chest_veto ||
+                    !is_male_vetoed_booru(rd[i], male_chests.view_of(), fchecks.view_of(), lower_cues.view_of(), nonchest) {
+                    explicit_all.push(rd[i])
+                    if rd[i].kind == .Buttocks || rd[i].kind == .Crotch { nonchest = true }
+                }
+            }
+        }
+        if !confirmed && explicit_all.len() > 0 { confirmed = true }
+
+        // 2B: Adaptive Hybrid 3x2 (42%x58% edge cols + 44%x60% center col) + edge-col nv640 hflip
+        //     on confirmed landscape ROI, or 2x2 (60%x60%) on portrait / unconfirmed ROI.
+        if confirmed || (gate.explicit >= 0.30 && male_chests.len() == 0) {
+            let use_3x2 = !is_portrait && confirmed
+            let nx: u64 = if use_3x2 { 3u64 } else { 2u64 }
+            let col_x: [u32; 3] = [roi.x, roi.x, roi.x]
+            let col_w: [u32; 3] = [0u32, 0u32, 0u32]
+            let col_h: [u32; 3] = [0u32, 0u32, 0u32]
+            if use_3x2 {
+                let ew = (roi.w.to_f32() * 0.42).to_u32()
+                let eh = (roi.h.to_f32() * 0.58).to_u32()
+                let cw = (roi.w.to_f32() * 0.44).to_u32()
+                let ch = (roi.h.to_f32() * 0.60).to_u32()
+                col_x[0] = roi.x
+                col_w[0] = ew
+                col_h[0] = eh
+                col_x[1] = roi.x + (roi.w - cw) / 2u32
+                col_w[1] = cw
+                col_h[1] = ch
+                col_x[2] = roi.x + roi.w - ew
+                col_w[2] = ew
+                col_h[2] = eh
+            } else {
+                let tw = (roi.w.to_f32() * 0.60).to_u32()
+                let th = (roi.h.to_f32() * 0.60).to_u32()
+                col_x[0] = roi.x
+                col_w[0] = tw
+                col_h[0] = th
+                col_x[1] = roi.x + roi.w - tw
+                col_w[1] = tw
+                col_h[1] = th
+            }
+            if col_w[0] >= 64u32 && col_h[0] >= 64u32 {
+                let t_aa_thr = if confirmed { tile_conf_t } else { tile_risk_t }
+                for xi in 0..nx {
+                    let tx = col_x[xi]
+                    let tw = col_w[xi]
+                    let th = col_h[xi]
+                    let tys: [u32; 2] = [roi.y, roi.y + roi.h - th]
+                    let is_edge_col = !is_portrait && (xi == 0u64 || xi == nx - 1u64)
+                    for yi in 0..2u64 {
+                        let rtt = prep_yolo_tent_roi_ex(img, tx, tys[yi], tw, th, 0i32, false, 640u32, 640u32, 114.0 / 255.0)
+                        let td = infer_booru_from_roi(models.booru, rtt, wf, hf, t_aa_thr, cfg.parts)?
+                        let t_nv = if models.nevermore != 0u64 && (confirmed || td.len() > 0) {
+                            infer_nevermore_all_from_roi(models.nevermore, rtt, wf, hf, cfg.parts, nv_tile_t, nv_tile_t, nv_tile_t + 0.04)?
+                        } else {
+                            NevermoreAllOutput { explicit: [], male_chests: [], fchecks: [] }
+                        }
+                        let comb_m: Vec<DetBox> = []
+                        for m in 0..male_chests.len() { comb_m.push(male_chests[m]) }
+                        for m in 0..t_nv.male_chests.len() { comb_m.push(t_nv.male_chests[m]) }
+
+                        for i in 0..td.len() {
+                            if !cfg.male_chest_veto ||
+                                !is_male_vetoed_booru(td[i], comb_m.view_of(), t_nv.fchecks.view_of(), lower_cues.view_of(), nonchest) {
+                                explicit_all.push(td[i])
+                            }
+                        }
+                        if confirmed {
+                            for i in 0..t_nv.explicit.len() {
+                                if !cfg.male_chest_veto || !is_male_vetoed_nv(t_nv.explicit[i], comb_m.view_of(), nonchest) {
+                                    explicit_all.push(t_nv.explicit[i])
+                                }
+                            }
+                        }
+
+                        // Edge-column hflip TTA with nevermore_640 (fixes side-profile orientation bias)
+                        if confirmed && is_edge_col && models.nevermore != 0u64 {
+                            let rth = prep_yolo_tent_roi_ex(img, tx, tys[yi], tw, th, 0i32, true, 640u32, 640u32, 114.0 / 255.0)
+                            let h_nv = infer_nevermore_all_from_roi(models.nevermore, rth, wf, hf, cfg.parts, nv_tile_t, nv_tile_t, nv_tile_t + 0.04)?
+                            let h_m: Vec<DetBox> = []
+                            for m in 0..male_chests.len() { h_m.push(male_chests[m]) }
+                            for m in 0..h_nv.male_chests.len() { h_m.push(h_nv.male_chests[m]) }
+                            for i in 0..h_nv.explicit.len() {
+                                if !cfg.male_chest_veto || !is_male_vetoed_nv(h_nv.explicit[i], h_m.view_of(), nonchest) {
+                                    explicit_all.push(h_nv.explicit[i])
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
+
     let detect_ms = (std.perf.now_ns() - t_det0) / 1_000_000
 
     if explicit_all.len() == 0 {
@@ -141,15 +357,14 @@ pub fn process_page_image(
         }
     }
 
-    // Stage 2: 100%-ANE speech bubbles (`marco_balloon_v8n_480` 3.42 ms) + faces/text (`manga109_yolo11n` 3.98 ms)
+    // Stage 2: Content-ROI speech bubbles (`marco_balloon_v8n_480`) + faces/text (`manga109_yolo11n`)
+    // Reuses `rt640` at 0 prep cost for `manga109_yolo11n`!
     let t_sh0 = std.perf.now_ns()
-    let m109 = match move m109_cached {
-        .Some(v) => v
-        .None => infer_manga109_from_letterbox(models.manga109, lb640, wf, hf, 0.30)?
-    }
+    let m109 = infer_manga109_from_roi(models.manga109, rt640, wf, hf, 0.30)?
     let bubble_dets: Vec<DetBox> = if cfg.protect_bubbles {
         if models.balloon != 0u64 {
-            infer_marco_balloons(models.balloon, img, cfg.bubble_thresh)?
+            let rt_bal = prep_yolo_tent_roi_ex(img, roi.x, roi.y, roi.w, roi.h, 0i32, false, 480u32, 480u32, 114.0 / 255.0)
+            infer_marco_balloons_from_roi(models.balloon, rt_bal, wf, hf, cfg.bubble_thresh)?
         } else if !cfg.fast_live && models.ogkalu != 0u64 {
             infer_ogkalu_bubbles(models.ogkalu, img, cfg.bubble_thresh)?
         } else {
@@ -191,7 +406,6 @@ pub fn process_page_image(
             }
             .Face => {
                 if cfg.protect_faces {
-                    face_count += 1
                     shields.push(d)
                 }
             }
@@ -199,11 +413,23 @@ pub fn process_page_image(
         }
     }
 
-    let explicit_final = nms_boxes(move explicit_all, 0.45, false)
+    let explicit_merged = merge_boxes(move explicit_all, 0.45)
+    let (explicit_final, sh_veto) = apply_shield_fp_veto(move explicit_merged, shields.view_of())
+    vetoed_count += sh_veto
+    let shields_clean = filter_hallucinated_face_shields(move shields, explicit_final.view_of())
+    for i in 0..shields_clean.len() {
+        if shields_clean[i].kind == .Face {
+            face_count += 1
+        }
+    }
     let shield_ms = (std.perf.now_ns() - t_sh0) / 1_000_000
 
     let t_bl0 = std.perf.now_ns()
-    let blurred_img = apply_styled_censor(img, explicit_final.view_of(), shields.view_of(), cfg)
+    let blurred_img: Option<image.Image> = if explicit_final.len() > 0 {
+        .Some(apply_styled_censor(img, explicit_final.view_of(), shields_clean.view_of(), cfg))
+    } else {
+        .None
+    }
     let blur_ms = (std.perf.now_ns() - t_bl0) / 1_000_000
 
     let explicit_count = explicit_final.len()
@@ -226,9 +452,9 @@ pub fn process_page_image(
             blur_ms,
             blurred: explicit_count > 0
         },
-        output_image: .Some(move blurred_img),
+        output_image: move blurred_img,
         explicit_boxes: move explicit_final,
-        shield_boxes: move shields
+        shield_boxes: move shields_clean
     }
 }
 

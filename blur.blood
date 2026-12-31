@@ -290,6 +290,14 @@ pub fn apply_styled_censor(
     let cwu = cw.to_u64()
     let src = img.pixels.view_of()
 
+    // Pre-filter hallucinated Face shields overlapping confirmed explicit anatomy (matches live macOS anti-hole guard)
+    let eff_shields: Vec<DetBox> = []
+    for s in 0..shields.len() {
+        if !is_hallucinated_face_shield(shields[s], explicit_regions) {
+            eff_shields.push(shields[s])
+        }
+    }
+
     for ry in 0..ch {
         let py_u = by0 + ry
         let py = py_u.to_f32() + 0.5
@@ -307,8 +315,8 @@ pub fn apply_styled_censor(
             if m <= 0.002 { continue }
 
             let prot: f32 = 0.0
-            for s in 0..shields.len() {
-                let p = shield_alpha(px, py, shields[s])
+            for s in 0..eff_shields.len() {
+                let p = shield_alpha(px, py, eff_shields[s])
                 if p > prot { prot = p }
             }
             let alpha = std.f32.clamp(m * (1.0 - prot), 0.0, 1.0)

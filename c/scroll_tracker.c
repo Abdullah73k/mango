@@ -123,7 +123,7 @@ ScrollTrackerConfig scroll_tracker_default_config(void) {
     c.offscreen_margin = 24.0f;
     c.lead_pad_gain_s  = 0.014f;
     c.lead_pad_max_px  = 12.0f;
-    c.grace_frames     = 2;
+    c.grace_frames     = 3;
     c.iou_merge_thresh = 0.30f;
     c.ema_new_weight   = 0.80f;
     return c;
@@ -643,6 +643,7 @@ static void verify_shift_256(
     float                est_dy,
     float               *out_verify_ratio,
     float               *out_mean_sad_shift,
+    float               *out_mean_sad_zero,
     uint32_t            *out_vpts
 ) {
     int32_t dy_int = (int32_t)lrintf(est_dy);
@@ -695,6 +696,9 @@ static void verify_shift_256(
     }
 
     *out_mean_sad_shift = (vpts > 0u) ? (float)(sad_shifted / (double)vpts) : 255.0f;
+    if (out_mean_sad_zero) {
+        *out_mean_sad_zero = (vpts > 0u) ? (float)(sad_zero / (double)vpts) : 255.0f;
+    }
     *out_verify_ratio   = (vpts > 0u) ? (float)(sad_shifted / (sad_zero + 1e-3)) : 1.0f;
     *out_vpts           = vpts;
 }
@@ -853,7 +857,10 @@ int32_t scroll_tracker_estimate(
         return 0;
     }
 
-    /* 3. Dynamic static-chrome detection (sticky top navbar & bottom toolbar) */
+    /* 3. Dynamic static-chrome detection (sticky top navbar & bottom toolbar).
+     *    After finding the static prefix, trim trailing featureless uniform bands (solid white
+     *    or solid black manga page top/bottom margins) back to the real chrome divider edge so
+     *    a dark/white manga margin NEVER latches as browser chrome and clips top-of-page blurs! */
     uint32_t y_top = 0u;
     uint32_t max_top = h / 4u;
     uint32_t consec_moving = 0u;
@@ -864,6 +871,24 @@ int32_t scroll_tracker_estimate(
         } else {
             consec_moving++;
             if (consec_moving >= 4u) break;
+        }
+    }
+    while (y_top > 0u) {
+        uint32_t ry = y_top - 1u;
+        float lo = t->curr_v_luma[1][ry], hi = lo;
+        float vg = 0.0f;
+        for (uint32_t s = 1u; s < ST_NUM_VSTRIPS - 1u; s++) {
+            float v = t->curr_v_luma[s][ry];
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+            if (ry > 0u) vg += fabsf(v - t->curr_v_luma[s][ry - 1u]);
+        }
+        float vgrad = vg / (float)(ST_NUM_VSTRIPS - 2u);
+        float hspan = hi - lo;
+        if (vgrad < 1.2f && hspan < 3.0f) {
+            y_top--;
+        } else {
+            break;
         }
     }
     if (y_top > 0u && y_top + 4u < max_top) {
@@ -880,6 +905,24 @@ int32_t scroll_tracker_estimate(
         } else {
             consec_moving++;
             if (consec_moving >= 4u) break;
+        }
+    }
+    while (y_bot < h) {
+        uint32_t ry = y_bot;
+        float lo = t->curr_v_luma[1][ry], hi = lo;
+        float vg = 0.0f;
+        for (uint32_t s = 1u; s < ST_NUM_VSTRIPS - 1u; s++) {
+            float v = t->curr_v_luma[s][ry];
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+            if (ry + 1u < h) vg += fabsf(v - t->curr_v_luma[s][ry + 1u]);
+        }
+        float vgrad = vg / (float)(ST_NUM_VSTRIPS - 2u);
+        float hspan = hi - lo;
+        if (vgrad < 1.2f && hspan < 3.0f) {
+            y_bot++;
+        } else {
+            break;
         }
     }
     if (y_bot < h && y_bot > min_bot + 4u) {
@@ -912,13 +955,18 @@ int32_t scroll_tracker_estimate(
         );
         if (curr_var < 2.0f) continue;
 
-        /* Suppress any remaining isolated static-chrome edges inside [y_top, y_bot) */
-        for (uint32_t y = y_top; y < y_bot; y++) {
-            float diff = fabsf(t->curr_v_luma[s][y] - t->anchor_v_luma[s][y]);
-            if (diff < 1.5f &&
-                fabsf(t->curr_v_grad[s][y]) > 3.0f &&
-                fabsf(t->anchor_v_grad[s][y]) > 3.0f) {
-                t->work_sig_b[y] = 0.0f;
+        /* Suppress any remaining isolated static-chrome edges inside [y_top, y_bot)
+         * ONLY when the page actually moved (dirty_ratio >= 0.15); on stationary frames
+         * with minor cursor/scrollbar/tooltip changes, zeroing static rows destroys 99%
+         * of the page gradient signal and triggers false scene_cut=1 overlay wipes! */
+        if (dirty_ratio >= 0.15f) {
+            for (uint32_t y = y_top; y < y_bot; y++) {
+                float diff = fabsf(t->curr_v_luma[s][y] - t->anchor_v_luma[s][y]);
+                if (diff < 1.5f &&
+                    fabsf(t->curr_v_grad[s][y]) > 3.0f &&
+                    fabsf(t->anchor_v_grad[s][y]) > 3.0f) {
+                    t->work_sig_b[y] = 0.0f;
+                }
             }
         }
 
@@ -976,27 +1024,31 @@ int32_t scroll_tracker_estimate(
     float est_dx = 0.0f;
     float verify_ratio = 1.0f;
     float mean_sad_shift = 255.0f;
+    float mean_sad_zero = 255.0f;
     uint32_t vpts = 0u;
     verify_shift_256(t, pixels, w, h, stride, is_bgra, y_top, y_bot, 0.0f, est_dy,
-                     &verify_ratio, &mean_sad_shift, &vpts);
+                     &verify_ratio, &mean_sad_shift, &mean_sad_zero, &vpts);
 
     /* 6. Horizontal dx pass (only when vertical-only lock did not already match pixels cleanly) */
     if (inliers >= 1 && !(vpts >= 32u && verify_ratio < 0.22f && mean_sad_shift < 8.5f)) {
         est_dx = estimate_horizontal_dx(t, pixels, w, h, stride, is_bgra, y_top, y_bot, est_dy);
         if (fabsf(est_dx) >= 0.5f) {
             verify_shift_256(t, pixels, w, h, stride, is_bgra, y_top, y_bot, est_dx, est_dy,
-                             &verify_ratio, &mean_sad_shift, &vpts);
+                             &verify_ratio, &mean_sad_shift, &mean_sad_zero, &vpts);
         }
     }
 
-    /* 6B. 4-Koma / Periodic Panel Alias Disambiguation:
-     * Only fires if peak #1 failed pixel verification while strips had strong structure.
-     * Checks up to 2 runner-up peaks from sum_corr and verifies them physically. */
-    if (n_valid >= 2u && (verify_ratio > 0.35f && mean_sad_shift > 8.0f)) {
+    /* 6B. 4-Koma / Periodic Panel / Dark-Panel Alias Disambiguation:
+     * Fires if peak #1 failed pixel verification OR individual strip PSRs were diluted on dark/
+     * cross-hatched manga art while sum_corr retains a pixel-verified rigid shift peak. */
+    if ((n_valid >= 2u && verify_ratio > 0.35f && mean_sad_shift > 8.0f) ||
+        (inliers < 2 && dirty_ratio >= 0.04f)) {
         uint32_t ymask = t->fft_n_y - 1u;
         int32_t excl[8];
-        int32_t n_excl = 1;
-        excl[0] = (int32_t)lrintf(est_dy);
+        int32_t n_excl = 0;
+        if (n_valid >= 2u) {
+            excl[n_excl++] = (int32_t)lrintf(est_dy);
+        }
 
         for (int attempt = 0; attempt < 6; attempt++) {
             int32_t best_s = 0;
@@ -1016,26 +1068,31 @@ int32_t scroll_tracker_estimate(
                     best_s = sh;
                 }
             }
-            excl[n_excl++] = best_s;
+            if (n_excl < 8) excl[n_excl++] = best_s;
 
             float alt_psr = compute_psr_at(t->sum_corr, t->fft_n_y, best_s, max_shift_y);
-            if (alt_psr < 2.5f) break;
+            float min_alt_psr = (inliers < 2) ? 3.5f : 2.5f;
+            if (alt_psr < min_alt_psr) break;
 
             float alt_dy = parabolic_refine(t->sum_corr, t->fft_n_y, best_s);
             float alt_dx = estimate_horizontal_dx(t, pixels, w, h, stride, is_bgra, y_top, y_bot, alt_dy);
-            float alt_vr = 1.0f, alt_sad = 255.0f;
+            float alt_vr = 1.0f, alt_sad = 255.0f, alt_sad0 = 255.0f;
             uint32_t alt_vpts = 0u;
             verify_shift_256(t, pixels, w, h, stride, is_bgra, y_top, y_bot, alt_dx, alt_dy,
-                             &alt_vr, &alt_sad, &alt_vpts);
-            if (alt_vpts >= 32u && alt_sad < mean_sad_shift * 0.5f && alt_vr < 0.30f && alt_sad < 12.0f) {
+                             &alt_vr, &alt_sad, &alt_sad0, &alt_vpts);
+            int pass_alt = (inliers < 2)
+                ? (alt_vpts >= 32u && alt_vr < 0.28f && alt_sad < 10.0f)
+                : (alt_vpts >= 32u && alt_sad < mean_sad_shift * 0.5f && alt_vr < 0.30f && alt_sad < 12.0f);
+            if (pass_alt) {
                 est_dy = alt_dy;
                 est_dx = alt_dx;
                 verify_ratio = alt_vr;
                 mean_sad_shift = alt_sad;
+                mean_sad_zero = alt_sad0;
                 vpts = alt_vpts;
                 /* Multi-peak periodic patterns inflate sidelobe std; floor PSR on verified pixel lock */
-                med_psr = (alt_psr < 8.5f && alt_vr < 0.15f && alt_sad < 6.0f) ? 8.5f : alt_psr;
-                inliers = (int32_t)n_valid;
+                med_psr = (alt_psr < 8.5f && alt_vr < 0.20f && alt_sad < 8.0f) ? 8.5f : alt_psr;
+                inliers = (n_valid >= 2u) ? (int32_t)n_valid : 3;
                 break;
             }
         }
@@ -1071,6 +1128,27 @@ int32_t scroll_tracker_estimate(
 
     int32_t scene_cut = (hard_fail || conf < 0.55f) ? 1 : 0;
 
+    /* Anti-false-cut guard on stationary pages with minor UI overlays / cursor / scrollbar /
+     * hover tooltips: if unshifted 256-pt luma error vs anchor is tiny, NEVER wipe blurs! */
+    if (scene_cut && vpts >= 32u &&
+        ((dirty_ratio < 0.15f && mean_sad_zero < 8.0f) ||
+         (dirty_ratio < 0.25f && mean_sad_zero < 5.0f))) {
+        out_est->anchor_dx      = 0.0f;
+        out_est->anchor_dy      = 0.0f;
+        out_est->frame_dx       = 0.0f - t->prev_anchor_dx;
+        out_est->frame_dy       = 0.0f - t->prev_anchor_dy;
+        out_est->confidence     = 0.90f;
+        out_est->verify_ratio   = 0.0f;
+        out_est->mean_sad_shift = mean_sad_zero;
+        out_est->median_psr     = 20.0f;
+        out_est->inlier_strips  = (int32_t)ST_NUM_VSTRIPS;
+        out_est->scene_cut      = 0;
+        out_est->need_reanchor  = 0;
+        t->prev_anchor_dx       = 0.0f;
+        t->prev_anchor_dy       = 0.0f;
+        return 0;
+    }
+
     out_est->verify_ratio   = verify_ratio;
     out_est->mean_sad_shift = mean_sad_shift;
     out_est->median_psr     = med_psr;
@@ -1101,20 +1179,260 @@ int32_t scroll_tracker_estimate(
 }
 
 /* ============================================================================
- * High-Level Box State Machine (Rigid Shift + Lead Pad + Delta-Y Inflight)
+ * High-Level Box State Machine (Rigid Shift + World-Space Memory + Delta-Y)
  * ============================================================================ */
 
-static float box_iou(const ScrollBox *a, const ScrollBox *b) {
-    float ix1 = (a->x1 > b->x1) ? a->x1 : b->x1;
-    float iy1 = (a->y1 > b->y1) ? a->y1 : b->y1;
-    float ix2 = (a->x2 < b->x2) ? a->x2 : b->x2;
-    float iy2 = (a->y2 < b->y2) ? a->y2 : b->y2;
+static float box_area_f(float x1, float y1, float x2, float y2) {
+    return fmaxf(0.0f, x2 - x1) * fmaxf(0.0f, y2 - y1);
+}
+
+static float box_inter_f(
+    float ax1, float ay1, float ax2, float ay2,
+    float bx1, float by1, float bx2, float by2
+) {
+    float ix1 = (ax1 > bx1) ? ax1 : bx1;
+    float iy1 = (ay1 > by1) ? ay1 : by1;
+    float ix2 = (ax2 < bx2) ? ax2 : bx2;
+    float iy2 = (ay2 < by2) ? ay2 : by2;
     if (ix2 <= ix1 || iy2 <= iy1) return 0.0f;
-    float inter = (ix2 - ix1) * (iy2 - iy1);
-    float area_a = fmaxf(0.0f, a->x2 - a->x1) * fmaxf(0.0f, a->y2 - a->y1);
-    float area_b = fmaxf(0.0f, b->x2 - b->x1) * fmaxf(0.0f, b->y2 - b->y1);
+    return (ix2 - ix1) * (iy2 - iy1);
+}
+
+static float box_iou(const ScrollBox *a, const ScrollBox *b) {
+    float inter = box_inter_f(a->x1, a->y1, a->x2, a->y2, b->x1, b->y1, b->x2, b->y2);
+    if (inter <= 0.0f) return 0.0f;
+    float area_a = box_area_f(a->x1, a->y1, a->x2, a->y2);
+    float area_b = box_area_f(b->x1, b->y1, b->x2, b->y2);
     float uni = area_a + area_b - inter;
     return (uni > 1e-6f) ? (inter / uni) : 0.0f;
+}
+
+static float box_max_edge_delta(const ScrollBox *a, const ScrollBox *b) {
+    float d1 = fabsf(a->x1 - b->x1);
+    float d2 = fabsf(a->y1 - b->y1);
+    float d3 = fabsf(a->x2 - b->x2);
+    float d4 = fabsf(a->y2 - b->y2);
+    float m12 = (d1 > d2) ? d1 : d2;
+    float m34 = (d3 > d4) ? d3 : d4;
+    return (m12 > m34) ? m12 : m34;
+}
+
+/* Returns >0 match score if boxes associate via IoU OR tight containment (e.g. partial Pass-1
+ * crop inside a full Deep Pass-2 box), 0 otherwise. */
+static float box_match_score(const ScrollBox *a, const ScrollBox *b, float iou_thresh) {
+    float inter = box_inter_f(a->x1, a->y1, a->x2, a->y2, b->x1, b->y1, b->x2, b->y2);
+    if (inter <= 0.0f) return 0.0f;
+    float aa = box_area_f(a->x1, a->y1, a->x2, a->y2);
+    float ab = box_area_f(b->x1, b->y1, b->x2, b->y2);
+    float uni = aa + ab - inter;
+    float iou = (uni > 1e-6f) ? (inter / uni) : 0.0f;
+    if (iou >= iou_thresh) return iou;
+    float min_a = (aa < ab) ? aa : ab;
+    float max_a = (aa > ab) ? aa : ab;
+    if (min_a > 1e-6f && max_a > 1e-6f) {
+        float cov_min = inter / min_a;
+        float cov_max = inter / max_a;
+        if (cov_min >= 0.60f && cov_max >= 0.18f) {
+            return 0.5f * iou + 0.25f * cov_min;
+        }
+    }
+    return 0.0f;
+}
+
+static inline ScrollBox world_box_to_screen(
+    const ScrollWorldBox *wb,
+    float                 cum_dx,
+    float                 cum_dy,
+    int32_t               grace_frames
+) {
+    ScrollBox b;
+    b.x1            = wb->wx1 + cum_dx;
+    b.y1            = wb->wy1 + cum_dy;
+    b.x2            = wb->wx2 + cum_dx;
+    b.y2            = wb->wy2 + cum_dy;
+    b.conf          = wb->conf;
+    b.kind          = wb->kind;
+    b.grace_left    = grace_frames;
+    b.verified_deep = wb->verified_deep;
+    return b;
+}
+
+static float world_box_identity_score(const ScrollBox *a, const ScrollBox *b, float req_iou) {
+    float inter = box_inter_f(a->x1, a->y1, a->x2, a->y2, b->x1, b->y1, b->x2, b->y2);
+    if (inter <= 0.0f) return 0.0f;
+    float aa = box_area_f(a->x1, a->y1, a->x2, a->y2);
+    float ab = box_area_f(b->x1, b->y1, b->x2, b->y2);
+    float uni = aa + ab - inter;
+    float iou = (uni > 1e-6f) ? (inter / uni) : 0.0f;
+    if (iou >= req_iou) return iou;
+    /* Also match strongly contained clipped-entry boxes (inter / min_area >= 0.85) so a
+     * partially entered box expands cleanly in-place without duplicating in world memory,
+     * while keeping adjacent overlapping regions (e.g. chest + torso at ~0.57) distinct! */
+    float min_a = (aa < ab) ? aa : ab;
+    if (min_a > 1e-6f && (inter / min_a) >= 0.85f) {
+        return 0.5f * iou + 0.25f * (inter / min_a);
+    }
+    return 0.0f;
+}
+
+static int32_t world_cache_find_match(
+    const ScrollBoxState *st,
+    const ScrollBox      *screen_box,
+    float                 iou_thresh
+) {
+    float req_iou = (iou_thresh > 0.45f) ? iou_thresh : 0.45f;
+    int32_t best_idx = -1;
+    float best_sc = 0.0f;
+    for (uint32_t i = 0u; i < st->world_count; i++) {
+        ScrollBox wb_s = world_box_to_screen(&st->world_boxes[i], st->cum_dx, st->cum_dy, 0);
+        float sc = world_box_identity_score(screen_box, &wb_s, req_iou);
+        if (sc > best_sc) {
+            best_sc = sc;
+            best_idx = (int32_t)i;
+        }
+    }
+    return best_idx;
+}
+
+static void world_cache_remove_idx(ScrollBoxState *st, uint32_t idx) {
+    if (idx >= st->world_count) return;
+    st->world_count--;
+    if (idx < st->world_count) {
+        st->world_boxes[idx] = st->world_boxes[st->world_count];
+    }
+}
+
+/* Insert or update a box in invariant page/world coordinates (wx = x - cum_dx, wy = y - cum_dy). */
+static void world_cache_upsert(
+    ScrollBoxState  *st,
+    const ScrollBox *screen_box,
+    int32_t          is_deep_verified,
+    float            ema_w
+) {
+    int32_t idx = world_cache_find_match(st, screen_box, st->cfg.iou_merge_thresh);
+    float wx1 = screen_box->x1 - st->cum_dx;
+    float wy1 = screen_box->y1 - st->cum_dy;
+    float wx2 = screen_box->x2 - st->cum_dx;
+    float wy2 = screen_box->y2 - st->cum_dy;
+
+    if (idx >= 0) {
+        ScrollWorldBox *wb = &st->world_boxes[idx];
+        ScrollBox wb_s = world_box_to_screen(wb, st->cum_dx, st->cum_dy, 0);
+        float edge_delta = box_max_edge_delta(&wb_s, screen_box);
+        float iou = box_iou(&wb_s, screen_box);
+
+        if (is_deep_verified) {
+            float old_a = box_area_f(wb->wx1, wb->wy1, wb->wx2, wb->wy2);
+            float new_a = box_area_f(wx1, wy1, wx2, wy2);
+            if (wb->verified_deep && (edge_delta <= 8.0f || new_a < old_a * 0.92f)) {
+                /* Anti-jitter deadband & anti-shrink: keep rock-steady verified world envelope
+                 * (expand smoothly when clearer view sees more, never pump inward on crop jitter!). */
+            } else {
+                float w = (wb->verified_deep && iou >= 0.60f && edge_delta <= 16.0f) ? 0.35f : ema_w;
+                float wo = 1.0f - w;
+                wb->wx1 = wo * wb->wx1 + w * wx1;
+                wb->wy1 = wo * wb->wy1 + w * wy1;
+                wb->wx2 = wo * wb->wx2 + w * wx2;
+                wb->wy2 = wo * wb->wy2 + w * wy2;
+            }
+            wb->verified_deep = 1;
+            wb->deep_miss_cnt = 0;
+        } else if (wb->verified_deep) {
+            /* NEVER shrink or destabilize a deep-verified world box using a shallow Pass-1 hit */
+            float old_a = box_area_f(wb->wx1, wb->wy1, wb->wx2, wb->wy2);
+            float new_a = box_area_f(wx1, wy1, wx2, wy2);
+            if (new_a > old_a * 1.15f && edge_delta > 6.0f) {
+                wb->wx1 = 0.70f * wb->wx1 + 0.30f * wx1;
+                wb->wy1 = 0.70f * wb->wy1 + 0.30f * wy1;
+                wb->wx2 = 0.70f * wb->wx2 + 0.30f * wx2;
+                wb->wy2 = 0.70f * wb->wy2 + 0.30f * wy2;
+            }
+        } else {
+            float wo = 1.0f - ema_w;
+            wb->wx1 = wo * wb->wx1 + ema_w * wx1;
+            wb->wy1 = wo * wb->wy1 + ema_w * wy1;
+            wb->wx2 = wo * wb->wx2 + ema_w * wx2;
+            wb->wy2 = wo * wb->wy2 + ema_w * wy2;
+        }
+        if (screen_box->conf > wb->conf) wb->conf = screen_box->conf;
+        wb->seen_count++;
+        wb->last_seen_seq = st->last_frame_seq;
+        return;
+    }
+
+    /* Evict oldest entry (preferring non-deep entries) if full */
+    uint32_t dst = st->world_count;
+    if (dst >= SCROLL_MAX_WORLD_BOXES) {
+        uint32_t evict = 0u;
+        int32_t found_shallow = 0;
+        for (uint32_t i = 0u; i < st->world_count; i++) {
+            if (!st->world_boxes[i].verified_deep) {
+                if (!found_shallow || st->world_boxes[i].last_seen_seq < st->world_boxes[evict].last_seen_seq) {
+                    evict = i;
+                    found_shallow = 1;
+                }
+            } else if (!found_shallow && st->world_boxes[i].last_seen_seq < st->world_boxes[evict].last_seen_seq) {
+                evict = i;
+            }
+        }
+        dst = evict;
+    } else {
+        st->world_count++;
+    }
+
+    ScrollWorldBox *wb = &st->world_boxes[dst];
+    wb->wx1           = wx1;
+    wb->wy1           = wy1;
+    wb->wx2           = wx2;
+    wb->wy2           = wy2;
+    wb->conf          = screen_box->conf;
+    wb->kind          = screen_box->kind;
+    wb->verified_deep = is_deep_verified ? 1 : 0;
+    wb->seen_count    = 1;
+    wb->deep_miss_cnt = 0;
+    wb->last_seen_seq = st->last_frame_seq;
+}
+
+/* Rehydrate any persistent verified world-space box that just scrolled back into view (0 ms!). */
+static int32_t world_cache_rehydrate(ScrollBoxState *st, float img_w, float img_h) {
+    if (st->world_count == 0u) return 0;
+    float clip_top = (st->content_top_px > 0.0f && st->content_top_px < img_h * 0.25f)
+        ? st->content_top_px : 0.0f;
+    float clip_bot = (st->content_bot_px > 0.0f && st->content_bot_px < img_h * 0.25f)
+        ? (img_h - st->content_bot_px) : img_h;
+    const float enter_margin = 12.0f; /* < offscreen_margin (24 px) for clean edge hysteresis */
+    int32_t added = 0;
+
+    for (uint32_t i = 0u; i < st->world_count; i++) {
+        const ScrollWorldBox *wb = &st->world_boxes[i];
+        if (!wb->verified_deep && wb->seen_count < 2) continue;
+
+        ScrollBox sb = world_box_to_screen(wb, st->cum_dx, st->cum_dy, st->cfg.grace_frames);
+        if (sb.x2 <= -enter_margin || sb.x1 >= img_w + enter_margin ||
+            sb.y2 <= clip_top - enter_margin || sb.y1 >= clip_bot + enter_margin) {
+            continue;
+        }
+
+        int32_t already_present = 0;
+        float sb_area = box_area_f(sb.x1, sb.y1, sb.x2, sb.y2);
+        for (uint32_t k = 0u; k < st->explicit_count; k++) {
+            const ScrollBox *ex = &st->explicit_boxes[k];
+            float iou = box_iou(&sb, ex);
+            float inter = box_inter_f(sb.x1, sb.y1, sb.x2, sb.y2, ex->x1, ex->y1, ex->x2, ex->y2);
+            /* Only consider `sb` already present if IoU >= 0.45 OR `ex` already covers >= 85% of `sb`.
+             * NEVER let a small existing sub-box block a larger verified world box from rehydrating! */
+            if (iou >= 0.45f || (sb_area > 1e-6f && (inter / sb_area) >= 0.85f)) {
+                if (wb->verified_deep) st->explicit_boxes[k].verified_deep = 1;
+                already_present = 1;
+                break;
+            }
+        }
+        if (!already_present && st->explicit_count < SCROLL_MAX_EXPLICIT_BOXES) {
+            st->explicit_boxes[st->explicit_count++] = sb;
+            added = 1;
+        }
+    }
+    return added;
 }
 
 static void shift_and_prune_boxes(
@@ -1148,6 +1466,29 @@ void scroll_state_init(ScrollBoxState *st, const ScrollTrackerConfig *cfg) {
     st->cfg = cfg ? *cfg : scroll_tracker_default_config();
 }
 
+int32_t scroll_state_has_active_deep_boxes(const ScrollBoxState *st) {
+    if (!st) return 0;
+    for (uint32_t i = 0u; i < st->explicit_count; i++) {
+        if (st->explicit_boxes[i].verified_deep) return 1;
+    }
+    return 0;
+}
+
+int32_t scroll_state_needs_settle_scan(const ScrollBoxState *st) {
+    if (!st || !st->dirty_since_settle) return 0;
+    if (!st->has_settled_deep) return 1;
+    /* If any active box hasn't been deep-verified yet, always settle to confirm/refine/prune it */
+    for (uint32_t i = 0u; i < st->explicit_count; i++) {
+        if (!st->explicit_boxes[i].verified_deep) return 1;
+    }
+    /* Suppress needless settle jitter for tiny < 16 px micro-scrolls on an already deep-settled page */
+    if (fabsf(st->cum_dy - st->last_deep_settle_dy) >= 16.0f ||
+        fabsf(st->cum_dx - st->last_deep_settle_dx) >= 16.0f) {
+        return 1;
+    }
+    return 0;
+}
+
 ScrollTriggerReason scroll_state_on_frame(
     ScrollBoxState       *st,
     uint64_t              frame_seq,
@@ -1164,6 +1505,8 @@ ScrollTriggerReason scroll_state_on_frame(
     if (dt_ms < 1.0) dt_ms = 1.0;
     if (dt_ms > 250.0) dt_ms = 250.0;
     st->last_frame_ms = now_ms;
+    st->last_frame_seq = frame_seq;
+    st->rehydrated_on_frame = 0;
 
     ScrollTriggerReason reason = SCROLL_TRIGGER_NONE;
 
@@ -1171,6 +1514,10 @@ ScrollTriggerReason scroll_state_on_frame(
         st->cut_epoch++;
         st->explicit_count = 0u;
         st->shield_count   = 0u;
+        st->world_count    = 0u;
+        st->has_settled_deep = 0;
+        st->last_deep_settle_dx = st->cum_dx;
+        st->last_deep_settle_dy = st->cum_dy;
         st->accum_dx_since_scan = 0.0f;
         st->accum_dy_since_scan = 0.0f;
         st->vx_px_s  = 0.0f;
@@ -1221,16 +1568,18 @@ ScrollTriggerReason scroll_state_on_frame(
         if (fabsf(fdx) >= 0.5f || fabsf(fdy) >= 0.5f) {
             st->last_motion_ms = now_ms;
             st->dirty_since_settle = 1;
-            /* Learn fixed browser navbar/footer boundaries conservatively across >=2 real
-             * vertical scroll frames (capped at 16% top / 12% bottom so white page gutters
-             * never latch as chrome, and reset cleanly on fullscreen/cut). */
-            if (fabsf(fdy) >= 2.0f) {
-                uint32_t max_top_chrome = (uint32_t)(img_h * 0.16f);
-                uint32_t max_bot_chrome = (uint32_t)(img_h * 0.12f);
+            /* Learn fixed browser navbar/footer boundaries conservatively across >=3 real
+             * vertical scroll frames (capped at 14% top / 10% bottom, and uniform page margins
+             * already trimmed back to real divider edges above). */
+            if (fabsf(fdy) >= 4.0f) {
+                uint32_t max_top_chrome = (uint32_t)(img_h * 0.14f);
+                uint32_t max_bot_chrome = (uint32_t)(img_h * 0.10f);
                 if (est->chrome_top_px >= 12u && est->chrome_top_px <= max_top_chrome) {
                     st->chrome_top_streak++;
-                    if (st->chrome_top_streak >= 2u) {
-                        float obs_top = (float)(est->chrome_top_px > 2u ? (est->chrome_top_px - 2u) : 0u);
+                    float obs_top = (float)(est->chrome_top_px > 2u ? (est->chrome_top_px - 2u) : 0u);
+                    if (st->content_top_px > 0.0f && obs_top < st->content_top_px) {
+                        st->content_top_px = obs_top;
+                    } else if (st->chrome_top_streak >= 3u) {
                         st->content_top_px = (st->content_top_px <= 0.0f)
                             ? obs_top : fminf(st->content_top_px, obs_top);
                     }
@@ -1240,8 +1589,10 @@ ScrollTriggerReason scroll_state_on_frame(
                 }
                 if (est->chrome_bot_px >= 12u && est->chrome_bot_px <= max_bot_chrome) {
                     st->chrome_bot_streak++;
-                    if (st->chrome_bot_streak >= 2u) {
-                        float obs_bot = (float)(est->chrome_bot_px > 2u ? (est->chrome_bot_px - 2u) : 0u);
+                    float obs_bot = (float)(est->chrome_bot_px > 2u ? (est->chrome_bot_px - 2u) : 0u);
+                    if (st->content_bot_px > 0.0f && obs_bot < st->content_bot_px) {
+                        st->content_bot_px = obs_bot;
+                    } else if (st->chrome_bot_streak >= 3u) {
                         st->content_bot_px = (st->content_bot_px <= 0.0f)
                             ? obs_bot : fminf(st->content_bot_px, obs_bot);
                     }
@@ -1254,6 +1605,8 @@ ScrollTriggerReason scroll_state_on_frame(
                                   fdx, fdy, img_w, img_h, st->cfg.offscreen_margin);
             shift_and_prune_boxes(st->shield_boxes, &st->shield_count,
                                   fdx, fdy, img_w, img_h, st->cfg.offscreen_margin);
+            /* Instant 0-ms re-entry of verified page boxes scrolling back into the viewport! */
+            st->rehydrated_on_frame = world_cache_rehydrate(st, img_w, img_h);
         }
 
         if (!st->has_scanned_once) {
@@ -1261,7 +1614,7 @@ ScrollTriggerReason scroll_state_on_frame(
         } else if (fabsf(st->accum_dy_since_scan) >= st->cfg.trigger_dy_px ||
                    fabsf(st->accum_dx_since_scan) >= st->cfg.trigger_dx_px) {
             reason = SCROLL_TRIGGER_DISPLACEMENT;
-        } else if (st->dirty_since_settle &&
+        } else if (scroll_state_needs_settle_scan(st) &&
                    fabsf(st->vx_px_s) < 15.0f &&
                    fabsf(st->vy_px_s) < 15.0f &&
                    (now_ms - st->last_motion_ms) >= st->cfg.settle_ms) {
@@ -1269,7 +1622,7 @@ ScrollTriggerReason scroll_state_on_frame(
         }
     }
 
-    /* Record cumulative scroll state into 64-entry ring buffer for async Delta-Y compensation */
+    /* Record cumulative scroll state into 128-entry ring buffer for async Delta-Y compensation */
     ScrollRingEntry *slot = &st->ring[frame_seq & (SCROLL_RING_SIZE - 1u)];
     slot->frame_seq = frame_seq;
     slot->cum_dx    = st->cum_dx;
@@ -1325,13 +1678,20 @@ int32_t scroll_state_apply_async_detections(
     if (out_inflight_dx) *out_inflight_dx = inflight_dx;
     if (out_inflight_dy) *out_inflight_dy = inflight_dy;
 
-    /* is_full_scan conventions:
-     *   0 = partial scan (preserve unmatched boxes)
-     *   1 = mid-scroll full explicit + full shields
-     *   2 = mid-scroll full explicit, shields skipped (preserve translated shields)
-     *   3 = SETTLE full explicit + full shields (0 grace -> immediate clear + 100% snap!)
-     *   4 = SETTLE or safe-gate clear, shields skipped (0 grace -> immediate clear + 100% snap!) */
-    int is_settle_or_clear = (is_full_scan == 3 || is_full_scan == 4) ? 1 : 0;
+    /* ScrollApplyMode semantics:
+     *   0 (ADDITIVE):                Phase 1 when Phase 2 follows -> NEVER delete existing boxes!
+     *   1/2 (MIDSCROLL_FULL/NOSH):   Mid-scroll shallow Pass 1 -> NEVER drop verified_deep boxes!
+     *   3/4 (SETTLE_DEEP/NOSH):      Complete uncancelled Deep Pass 2 (or safe-gate clear on 4)
+     *   5/6 (SETTLE_SHALLOW/NOSH):   Settle Pass 1 when Deep Pass 2 did not run */
+    int is_additive       = (is_full_scan == SCROLL_APPLY_ADDITIVE) ? 1 : 0;
+    int is_midscroll      = (is_full_scan == SCROLL_APPLY_MIDSCROLL_FULL ||
+                             is_full_scan == SCROLL_APPLY_MIDSCROLL_NOSHIELD) ? 1 : 0;
+    int is_settle_deep    = (is_full_scan == SCROLL_APPLY_SETTLE_DEEP ||
+                             is_full_scan == SCROLL_APPLY_SETTLE_DEEP_NOSHIELD) ? 1 : 0;
+    int is_safe_gate_clr  = (is_full_scan == SCROLL_APPLY_SETTLE_DEEP_NOSHIELD &&
+                             new_explicit_count == 0u) ? 1 : 0;
+    int is_settle_shallow = (is_full_scan == SCROLL_APPLY_SETTLE_SHALLOW ||
+                             is_full_scan == SCROLL_APPLY_SETTLE_SHALLOW_NOSHIELD) ? 1 : 0;
 
     /* Transform newly detected explicit boxes forward by (inflight_dx, inflight_dy) */
     ScrollBox shifted_new[SCROLL_MAX_EXPLICIT_BOXES];
@@ -1345,6 +1705,7 @@ int32_t scroll_state_apply_async_detections(
         b.y1 += inflight_dy;
         b.y2 += inflight_dy;
         b.grace_left = st->cfg.grace_frames;
+        if (is_settle_deep) b.verified_deep = 1;
         if (b.x2 < -st->cfg.offscreen_margin || b.x1 > img_w + st->cfg.offscreen_margin ||
             b.y2 < -st->cfg.offscreen_margin || b.y1 > img_h + st->cfg.offscreen_margin) {
             continue;
@@ -1352,64 +1713,176 @@ int32_t scroll_state_apply_async_detections(
         shifted_new[n_new++] = b;
     }
 
-    /* Merge via IoU + EMA + bounded hysteresis (ZERO permanent phantom blurs at rest!) */
     uint8_t matched_new[SCROLL_MAX_EXPLICIT_BOXES];
     memset(matched_new, 0, sizeof(matched_new));
 
     ScrollBox merged[SCROLL_MAX_EXPLICIT_BOXES];
     uint32_t n_merged = 0u;
-    float w_new = is_settle_or_clear ? 1.0f : st->cfg.ema_new_weight;
-    float w_old = 1.0f - w_new;
-    float edge_top = (st->content_top_px > 0.0f ? st->content_top_px : 0.0f) + 24.0f;
-    float edge_bot = img_h - (st->content_bot_px > 0.0f ? st->content_bot_px : 0.0f) - 24.0f;
+    float clip_top = (st->content_top_px > 0.0f && st->content_top_px < img_h * 0.25f)
+        ? st->content_top_px : 0.0f;
+    float clip_bot = (st->content_bot_px > 0.0f && st->content_bot_px < img_h * 0.25f)
+        ? (img_h - st->content_bot_px) : img_h;
 
     for (uint32_t i = 0u; i < st->explicit_count; i++) {
         ScrollBox old_b = st->explicit_boxes[i];
         int32_t best_j = -1;
-        float best_iou = st->cfg.iou_merge_thresh;
+        float best_score = 0.0f;
         for (uint32_t j = 0u; j < n_new; j++) {
             if (matched_new[j]) continue;
-            float iou = box_iou(&old_b, &shifted_new[j]);
-            if (iou >= best_iou) {
-                best_iou = iou;
+            float sc = box_match_score(&old_b, &shifted_new[j], st->cfg.iou_merge_thresh);
+            if (sc > best_score) {
+                best_score = sc;
                 best_j = (int32_t)j;
             }
         }
+
         if (best_j >= 0) {
             matched_new[best_j] = 1u;
             ScrollBox nb = shifted_new[best_j];
             ScrollBox m = nb;
-            m.x1 = w_old * old_b.x1 + w_new * nb.x1;
-            m.y1 = w_old * old_b.y1 + w_new * nb.y1;
-            m.x2 = w_old * old_b.x2 + w_new * nb.x2;
-            m.y2 = w_old * old_b.y2 + w_new * nb.y2;
+            float edge_delta = box_max_edge_delta(&old_b, &nb);
+            float iou = box_iou(&old_b, &nb);
+
+            if (is_settle_deep) {
+                m.verified_deep = 1;
+                float old_a = box_area_f(old_b.x1, old_b.y1, old_b.x2, old_b.y2);
+                float new_a = box_area_f(nb.x1, nb.y1, nb.x2, nb.y2);
+                if (old_b.verified_deep && (edge_delta <= 8.0f || new_a < old_a * 0.92f)) {
+                    /* Anti-jitter deadband & anti-shrink: keep rock-steady verified envelope */
+                    m.x1 = old_b.x1; m.y1 = old_b.y1;
+                    m.x2 = old_b.x2; m.y2 = old_b.y2;
+                } else {
+                    float w_new = (old_b.verified_deep && iou >= 0.60f && edge_delta <= 16.0f) ? 0.35f : 0.85f;
+                    float w_old = 1.0f - w_new;
+                    m.x1 = w_old * old_b.x1 + w_new * nb.x1;
+                    m.y1 = w_old * old_b.y1 + w_new * nb.y1;
+                    m.x2 = w_old * old_b.x2 + w_new * nb.x2;
+                    m.y2 = w_old * old_b.y2 + w_new * nb.y2;
+                }
+            } else if (old_b.verified_deep) {
+                /* Shallow Pass 1 matched a deep-verified box: NEVER shrink or destabilize it! */
+                m.verified_deep = 1;
+                float old_a = box_area_f(old_b.x1, old_b.y1, old_b.x2, old_b.y2);
+                float new_a = box_area_f(nb.x1, nb.y1, nb.x2, nb.y2);
+                if (new_a < old_a * 0.85f || edge_delta <= 6.0f) {
+                    m.x1 = old_b.x1; m.y1 = old_b.y1;
+                    m.x2 = old_b.x2; m.y2 = old_b.y2;
+                } else {
+                    m.x1 = 0.65f * old_b.x1 + 0.35f * nb.x1;
+                    m.y1 = 0.65f * old_b.y1 + 0.35f * nb.y1;
+                    m.x2 = 0.65f * old_b.x2 + 0.35f * nb.x2;
+                    m.y2 = 0.65f * old_b.y2 + 0.35f * nb.y2;
+                }
+            } else {
+                float w_new = is_settle_shallow ? 1.0f : st->cfg.ema_new_weight;
+                float w_old = 1.0f - w_new;
+                m.verified_deep = 0;
+                m.x1 = w_old * old_b.x1 + w_new * nb.x1;
+                m.y1 = w_old * old_b.y1 + w_new * nb.y1;
+                m.x2 = w_old * old_b.x2 + w_new * nb.x2;
+                m.y2 = w_old * old_b.y2 + w_new * nb.y2;
+            }
             m.grace_left = st->cfg.grace_frames;
             if (n_merged < SCROLL_MAX_EXPLICIT_BOXES) merged[n_merged++] = m;
+            world_cache_upsert(st, &m, m.verified_deep, is_settle_deep ? 0.85f : st->cfg.ema_new_weight);
         } else {
-            /* Immediate drop on settle / safe-gate clear, or if box is exiting viewport edge! */
-            int near_exit = (old_b.y1 < edge_top || old_b.y2 > edge_bot) ? 1 : 0;
-            if (is_settle_or_clear || (n_new == 0u && near_exit)) {
-                /* Drop immediately -> zero phantom blurs at rest or exiting screen! */
-            } else if (!is_full_scan) {
+            /* Unmatched existing box */
+            int32_t widx = world_cache_find_match(st, &old_b, st->cfg.iou_merge_thresh);
+            int32_t out_of_content = (old_b.y2 <= clip_top + 2.0f || old_b.y1 >= clip_bot - 2.0f ||
+                                      old_b.x2 <= 2.0f || old_b.x1 >= img_w - 2.0f) ? 1 : 0;
+
+            if (is_additive) {
+                /* Phase 1 while Phase 2 is pending: NEVER delete any existing box! */
                 if (n_merged < SCROLL_MAX_EXPLICIT_BOXES) merged[n_merged++] = old_b;
-            } else if (old_b.grace_left > 1) {
-                old_b.grace_left--;
-                if (n_merged < SCROLL_MAX_EXPLICIT_BOXES) merged[n_merged++] = old_b;
+            } else if (is_midscroll) {
+                if (old_b.verified_deep) {
+                    /* Deep-verified boxes are IMMUNE to shallow mid-scroll Pass-1 expiry! */
+                    old_b.grace_left = st->cfg.grace_frames;
+                    if (n_merged < SCROLL_MAX_EXPLICIT_BOXES) merged[n_merged++] = old_b;
+                } else if (widx >= 0 && st->world_boxes[widx].seen_count >= 2 && !out_of_content) {
+                    /* Multi-scan confirmed box mid-scroll: hold stably until Deep Pass 2 on settle */
+                    old_b.grace_left = st->cfg.grace_frames;
+                    if (n_merged < SCROLL_MAX_EXPLICIT_BOXES) merged[n_merged++] = old_b;
+                } else if (old_b.grace_left > 1) {
+                    old_b.grace_left--;
+                    if (n_merged < SCROLL_MAX_EXPLICIT_BOXES) merged[n_merged++] = old_b;
+                }
+            } else if (is_settle_deep) {
+                if (out_of_content) {
+                    /* Scrolled behind chrome / offscreen -> drop from active (stays in world cache!) */
+                } else if (is_safe_gate_clr) {
+                    /* Unmistakable clean SFW safe-gate clear -> drop & purge world entry */
+                    if (widx >= 0) world_cache_remove_idx(st, (uint32_t)widx);
+                } else if (!old_b.verified_deep) {
+                    /* Unverified shallow mid-scroll box rejected by Deep Pass 2 -> drop immediately */
+                    if (widx >= 0 && !st->world_boxes[widx].verified_deep) {
+                        world_cache_remove_idx(st, (uint32_t)widx);
+                    }
+                } else {
+                    /* Deep-verified box still visible inside content region on the SAME cut_epoch */
+                    int32_t edge_clipped = (old_b.y1 < clip_top + 16.0f || old_b.y2 > clip_bot - 16.0f ||
+                                            old_b.x1 < 16.0f || old_b.x2 > img_w - 16.0f) ? 1 : 0;
+                    if (edge_clipped) {
+                        /* Half-visible anatomy at viewport edge is naturally missed by YOLO; keep locked! */
+                        old_b.grace_left = st->cfg.grace_frames;
+                        if (n_merged < SCROLL_MAX_EXPLICIT_BOXES) merged[n_merged++] = old_b;
+                    } else if (widx >= 0) {
+                        ScrollWorldBox *wb = &st->world_boxes[widx];
+                        if (n_new > 0u) {
+                            /* Same cut_epoch & page is still actively explicit: NEVER drop a
+                             * deep-verified world box due to borderline crop/tile threshold dips! */
+                            old_b.grace_left = st->cfg.grace_frames;
+                            if (n_merged < SCROLL_MAX_EXPLICIT_BOXES) merged[n_merged++] = old_b;
+                        } else {
+                            /* Entire viewport returned 0 explicit detections on a full Deep Pass 2:
+                             * drop after 2 consecutive full empty settles (or weak 1-seen box) so an
+                             * in-place DOM change without a scene cut can never leave a stuck blur. */
+                            wb->deep_miss_cnt++;
+                            if (wb->deep_miss_cnt >= 2 ||
+                                (wb->seen_count <= 1 && wb->conf < 0.55f)) {
+                                world_cache_remove_idx(st, (uint32_t)widx);
+                            } else {
+                                old_b.grace_left = st->cfg.grace_frames;
+                                if (n_merged < SCROLL_MAX_EXPLICIT_BOXES) merged[n_merged++] = old_b;
+                            }
+                        }
+                    }
+                }
+            } else if (is_settle_shallow) {
+                /* Low-risk settle without Deep Pass 2: drop shallow boxes, preserve verified_deep */
+                if (old_b.verified_deep && !out_of_content) {
+                    if (n_merged < SCROLL_MAX_EXPLICIT_BOXES) merged[n_merged++] = old_b;
+                } else if (!old_b.verified_deep && widx >= 0 && !st->world_boxes[widx].verified_deep) {
+                    world_cache_remove_idx(st, (uint32_t)widx);
+                }
             }
         }
     }
 
     for (uint32_t j = 0u; j < n_new; j++) {
         if (!matched_new[j] && n_merged < SCROLL_MAX_EXPLICIT_BOXES) {
-            merged[n_merged++] = shifted_new[j];
+            ScrollBox nb = shifted_new[j];
+            nb.verified_deep = is_settle_deep ? 1 : 0;
+            nb.grace_left = st->cfg.grace_frames;
+            merged[n_merged++] = nb;
+            world_cache_upsert(st, &nb, nb.verified_deep, 1.0f);
         }
     }
 
     memcpy(st->explicit_boxes, merged, (size_t)n_merged * sizeof(ScrollBox));
     st->explicit_count = n_merged;
 
+    if (is_settle_deep && !is_safe_gate_clr) {
+        st->has_settled_deep    = 1;
+        st->last_deep_settle_dx = st->cum_dx;
+        st->last_deep_settle_dy = st->cum_dy;
+    }
+
     /* Replace shields only when a shield pass ran (preserve translated shields on fast-scroll skip!) */
-    if (new_shields != NULL || new_shield_count > 0u || is_full_scan == 1 || is_full_scan == 3) {
+    if (new_shields != NULL || new_shield_count > 0u ||
+        is_full_scan == SCROLL_APPLY_MIDSCROLL_FULL ||
+        is_full_scan == SCROLL_APPLY_SETTLE_DEEP ||
+        is_full_scan == SCROLL_APPLY_SETTLE_SHALLOW) {
         uint32_t n_sh = 0u;
         uint32_t cap_sh = (new_shield_count > SCROLL_MAX_SHIELD_BOXES)
             ? SCROLL_MAX_SHIELD_BOXES : new_shield_count;
@@ -1451,7 +1924,10 @@ void scroll_state_get_render_boxes(
     if (fabsf(st->vy_px_s) < 120.0f) lead_y = 0.0f;
     if (fabsf(st->vx_px_s) < 120.0f) lead_x = 0.0f;
 
-    /* Clamp rendered boxes cleanly to scrollable content region (never blur browser navbar!) */
+    /* Visible content region (exclude static browser navbar / footer).
+     * Skip boxes completely hidden behind chrome, but DO NOT squish partially visible boxes
+     * to clip_y_min before mask baking: _clipLayer clips cleanly at content_top_px so the
+     * superellipse stays 100% opaque right up to the navbar edge and slides out pre-blurred! */
     float clip_y_min = (st->content_top_px > 0.0f && st->content_top_px < img_h * 0.25f)
         ? st->content_top_px : 0.0f;
     float clip_y_max = (st->content_bot_px > 0.0f && st->content_bot_px < img_h * 0.25f)
@@ -1466,10 +1942,14 @@ void scroll_state_get_render_boxes(
         if (st->vx_px_s < 0.0f)      b.x1 -= lead_x;
         else if (st->vx_px_s > 0.0f) b.x2 += lead_x;
 
+        if (b.x2 <= 2.0f || b.x1 >= img_w - 2.0f ||
+            b.y2 <= clip_y_min + 2.0f || b.y1 >= clip_y_max - 2.0f) {
+            continue;
+        }
         b.x1 = st_clampf(b.x1, 0.0f, img_w);
-        b.y1 = st_clampf(b.y1, clip_y_min, clip_y_max);
+        b.y1 = st_clampf(b.y1, 0.0f, img_h);
         b.x2 = st_clampf(b.x2, 0.0f, img_w);
-        b.y2 = st_clampf(b.y2, clip_y_min, clip_y_max);
+        b.y2 = st_clampf(b.y2, 0.0f, img_h);
         if (b.x2 <= b.x1 + 2.0f || b.y2 <= b.y1 + 2.0f) continue;
         if (out_explicit) out_explicit[n_exp] = b;
         n_exp++;
@@ -1479,10 +1959,14 @@ void scroll_state_get_render_boxes(
     uint32_t n_sh = 0u;
     for (uint32_t i = 0u; i < st->shield_count && n_sh < max_shields; i++) {
         ScrollBox b = st->shield_boxes[i];
+        if (b.x2 <= 2.0f || b.x1 >= img_w - 2.0f ||
+            b.y2 <= clip_y_min + 2.0f || b.y1 >= clip_y_max - 2.0f) {
+            continue;
+        }
         b.x1 = st_clampf(b.x1, 0.0f, img_w);
-        b.y1 = st_clampf(b.y1, clip_y_min, clip_y_max);
+        b.y1 = st_clampf(b.y1, 0.0f, img_h);
         b.x2 = st_clampf(b.x2, 0.0f, img_w);
-        b.y2 = st_clampf(b.y2, clip_y_min, clip_y_max);
+        b.y2 = st_clampf(b.y2, 0.0f, img_h);
         if (b.x2 <= b.x1 + 2.0f || b.y2 <= b.y1 + 2.0f) continue;
         if (out_shields) out_shields[n_sh] = b;
         n_sh++;

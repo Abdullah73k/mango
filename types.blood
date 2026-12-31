@@ -33,14 +33,18 @@ pub fn Rect.area(r: Rect) -> f32 {
     r.width() * r.height()
 }
 
-pub fn rect_iou(a: Rect, b: Rect) -> f32 {
+pub fn rect_inter(a: Rect, b: Rect) -> f32 {
     let ix1 = std.f32.max(a.x1, b.x1)
     let iy1 = std.f32.max(a.y1, b.y1)
     let ix2 = std.f32.min(a.x2, b.x2)
     let iy2 = std.f32.min(a.y2, b.y2)
     let iw = std.f32.max(0.0, ix2 - ix1)
     let ih = std.f32.max(0.0, iy2 - iy1)
-    let inter = iw * ih
+    iw * ih
+}
+
+pub fn rect_iou(a: Rect, b: Rect) -> f32 {
+    let inter = rect_inter(a, b)
     let denom = a.area() + b.area() - inter
     if denom <= 0.000001 { 0.0 } else { inter / denom }
 }
@@ -50,6 +54,7 @@ pub struct DetBox {
     pub kind: RegionKind
     pub conf: f32
     pub rect: Rect
+    pub src: u8 = 0u8
 }
 
 @derive(Copy, Show)

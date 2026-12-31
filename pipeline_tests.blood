@@ -31,16 +31,17 @@ test "nms keeps separate breasts and crotch and male-chest veto drops male chest
     assert kept[0].kind == .Breasts
     assert kept[1].kind == .Crotch
 
-    let male_boxes: Vec<Rect> = [Rect { x1: 110.0, y1: 105.0, x2: 235.0, y2: 215.0 }]
+    let male_boxes: Vec<DetBox> = [DetBox { kind: .FallbackBody, conf: 0.72, rect: Rect { x1: 110.0, y1: 105.0, x2: 235.0, y2: 215.0 } }]
+    let empty_fc: Vec<DetBox> = []
     let empty_lows: Vec<Rect> = []
-    let (vetoed_out, n_veto) = apply_male_chest_veto(kept.clone(), male_boxes.view_of(), empty_lows.view_of(), 0.25)
+    let (vetoed_out, n_veto) = apply_male_chest_veto(kept.clone(), male_boxes.view_of(), empty_fc.view_of(), empty_lows.view_of(), false)
     assert n_veto == 1u64
     assert vetoed_out.len() == 1
     assert vetoed_out[0].kind == .Crotch
 
     // Anatomical exemption: nude character with lower-body cue directly underneath is NOT vetoed.
     let low_below: Vec<Rect> = [Rect { x1: 120.0, y1: 280.0, x2: 220.0, y2: 360.0 }]
-    let (exempt_out, n_veto_ex) = apply_male_chest_veto(move kept, male_boxes.view_of(), low_below.view_of(), 0.25)
+    let (exempt_out, n_veto_ex) = apply_male_chest_veto(move kept, male_boxes.view_of(), empty_fc.view_of(), low_below.view_of(), false)
     assert n_veto_ex == 0u64
     assert exempt_out.len() == 2
 }
@@ -237,4 +238,201 @@ test "headless Mango UI renders all 6 tabs with zero strict layout lint findings
             assert findings.len() == 0u64
         }
     }
+}
+
+test "tent resizer and rotated sub-ROI unmapping roundtrip cleanly" {
+    let w: u32 = 200
+    let h: u32 = 100
+    let px: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4u64, 128u8)
+    let img = image.Image { w, h, pixels: move px }
+
+    let rt0 = prep_yolo_tent_roi(img, 20u32, 10u32, 160u32, 80u32, 0i32, 64u32, 64u32, 0.5f32)
+    assert rt0.data.len() == 3u64 * 64u64 * 64u64
+    let center_v = rt0.data[32u64 * 64u64 + 32u64]
+    assert center_v > 0.49 && center_v < 0.51
+
+    // 90 deg CCW unmapping: point at (x=100, y=50) inside ROI (20,10,160,80) -> local (80,40)
+    // Under rot=90 CCW: fx = dy_local=40, fy = roi_w - dx_local = 80
+    let rt90 = prep_yolo_tent_roi(img, 20u32, 10u32, 160u32, 80u32, 90i32, 64u32, 64u32, 0.5f32)
+    let cx90 = rt90.dx + 40.0 * rt90.scale
+    let cy90 = rt90.dy + 80.0 * rt90.scale
+    let bw90 = 20.0 * rt90.scale
+    let bh90 = 40.0 * rt90.scale
+    let r90 = unmap_roi_box(cx90, cy90, bw90, bh90, rt90.scale, rt90.dx, rt90.dy, 20u32, 10u32, 160u32, 80u32, 90i32, 200.0, 100.0)
+    assert r90.x1 > 78.0 && r90.x1 < 82.0
+    assert r90.x2 > 118.0 && r90.x2 < 122.0
+    assert r90.y1 > 38.0 && r90.y1 < 42.0
+    assert r90.y2 > 58.0 && r90.y2 < 62.0
+}
+
+test "fixed male-chest veto supports female-dominant override and both-pec containment" {
+    // 1. Both-pec booru box wrapping a single-pec male_breast_exposed box -> MUST veto!
+    let both_pecs = DetBox { kind: .Breasts, conf: 0.72, rect: Rect { x1: 100.0, y1: 100.0, x2: 320.0, y2: 240.0 } }
+    let one_male = DetBox { kind: .FallbackBody, conf: 0.62, rect: Rect { x1: 205.0, y1: 110.0, x2: 315.0, y2: 235.0 } }
+    let males: Vec<DetBox> = [one_male]
+    let empty_fc: Vec<DetBox> = []
+    let empty_low: Vec<Rect> = []
+    assert is_male_vetoed_booru(both_pecs, males.view_of(), empty_fc.view_of(), empty_low.view_of(), false)
+
+    // 2. Real female breast where nevermore sees female=0.64 > male=0.38 -> MUST NOT veto!
+    let real_fem = DetBox { kind: .Breasts, conf: 0.79, rect: Rect { x1: 500.0, y1: 300.0, x2: 600.0, y2: 460.0 } }
+    let weak_male: Vec<DetBox> = [DetBox { kind: .FallbackBody, conf: 0.38, rect: Rect { x1: 505.0, y1: 305.0, x2: 595.0, y2: 455.0 } }]
+    let strong_fem: Vec<DetBox> = [DetBox { kind: .Breasts, conf: 0.64, rect: Rect { x1: 502.0, y1: 302.0, x2: 598.0, y2: 458.0 }, src: 101u8 }]
+    assert !is_male_vetoed_booru(real_fem, weak_male.view_of(), strong_fem.view_of(), empty_low.view_of(), false)
+
+    // 3. Shield FP veto drops nevermore ear/nose face hallucination & bubble FP, keeps real breast!
+    let dets: Vec<DetBox> = [
+        DetBox { kind: .Crotch, conf: 0.70, rect: Rect { x1: 50.0, y1: 50.0, x2: 110.0, y2: 110.0 }, src: 2u8 },
+        DetBox { kind: .Breasts, conf: 0.65, rect: Rect { x1: 210.0, y1: 210.0, x2: 280.0, y2: 270.0 }, src: 0u8 },
+        DetBox { kind: .Breasts, conf: 0.80, rect: Rect { x1: 400.0, y1: 400.0, x2: 520.0, y2: 500.0 }, src: 0u8 }
+    ]
+    let shields: Vec<DetBox> = [
+        DetBox { kind: .Face, conf: 0.85, rect: Rect { x1: 40.0, y1: 40.0, x2: 130.0, y2: 130.0 } },
+        DetBox { kind: .Bubble, conf: 0.90, rect: Rect { x1: 200.0, y1: 200.0, x2: 300.0, y2: 300.0 } }
+    ]
+    let (kept, n_veto) = apply_shield_fp_veto(move dets, shields.view_of())
+    assert n_veto == 2u64
+    assert kept.len() == 1u64
+    assert kept[0].rect.x1 == 400.0
+
+    // 4. Upside-down explicit-page veto guard: high-conf booru breast on page with buttocks/crotch
+    //    is NOT vetoed by weak upright male_breast (<0.65), while on chest-only page it IS vetoed.
+    let ud_breast = DetBox { kind: .Breasts, conf: 0.90, rect: Rect { x1: 300.0, y1: 120.0, x2: 440.0, y2: 240.0 }, src: 0u8 }
+    let weak_m: Vec<DetBox> = [DetBox { kind: .FallbackBody, conf: 0.52, rect: Rect { x1: 310.0, y1: 125.0, x2: 430.0, y2: 235.0 }, src: 1u8 }]
+    assert !is_male_vetoed_booru(ud_breast, weak_m.view_of(), empty_fc.view_of(), empty_low.view_of(), true)
+    assert is_male_vetoed_booru(ud_breast, weak_m.view_of(), empty_fc.view_of(), empty_low.view_of(), false)
+}
+
+test "enclosing box-union merge preserves larger anatomy boxes and booru provenance" {
+    // 1. Tight higher-conf nipple/nevermore box inside larger booru breast -> union, keeps src=0!
+    let dets: Vec<DetBox> = [
+        DetBox { kind: .Breasts, conf: 0.88, rect: Rect { x1: 130.0, y1: 130.0, x2: 190.0, y2: 190.0 }, src: 1u8 },
+        DetBox { kind: .Breasts, conf: 0.72, rect: Rect { x1: 100.0, y1: 100.0, x2: 220.0, y2: 220.0 }, src: 0u8 },
+        DetBox { kind: .Buttocks, conf: 0.85, rect: Rect { x1: 400.0, y1: 300.0, x2: 560.0, y2: 460.0 }, src: 0u8 }
+    ]
+    let merged = merge_boxes(move dets, 0.45)
+    assert merged.len() == 2u64
+    assert merged[0].rect.x1 == 100.0 && merged[0].rect.y1 == 100.0
+    assert merged[0].rect.x2 == 220.0 && merged[0].rect.y2 == 220.0
+    assert merged[0].conf == 0.88
+    assert merged[0].src == 0u8
+    assert merged[1].kind == .Buttocks
+
+    // 2. Partial-overlap union within 1.55x cap expands to cover both halves cleanly.
+    let partial: Vec<DetBox> = [
+        DetBox { kind: .Breasts, conf: 0.80, rect: Rect { x1: 100.0, y1: 100.0, x2: 200.0, y2: 200.0 }, src: 0u8 },
+        DetBox { kind: .Breasts, conf: 0.65, rect: Rect { x1: 135.0, y1: 100.0, x2: 235.0, y2: 200.0 }, src: 1u8 }
+    ]
+    let pm = merge_boxes(move partial, 0.45)
+    assert pm.len() == 1u64
+    assert pm[0].rect.x1 == 100.0 && pm[0].rect.x2 == 235.0
+}
+
+test "sustained-content ROI ignores single-column scrollbar border inside right gutter" {
+    let w: u32 = 640
+    let h: u32 = 400
+    let px: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4u64, 24u8)
+    let wu = w.to_u64()
+    // Top browser chrome bar (0..32): bright contrasting header
+    for y in 0..32u32 {
+        for x in 0..w {
+            let off = (y.to_u64() * wu + x.to_u64()) * 4u64
+            px[off] = 220u8; px[off + 1u64] = 220u8; px[off + 2u64] = 220u8; px[off + 3u64] = 255u8
+        }
+    }
+    // Manga content region in x=[110..530], y=[32..400] with alternating high-contrast stripes
+    for y in 32..h {
+        let v: u8 = if (y / 4u32) % 2u32 == 0u32 { 250u8 } else { 10u8 }
+        for x in 110..530u32 {
+            let off = (y.to_u64() * wu + x.to_u64()) * 4u64
+            px[off] = v; px[off + 1u64] = v; px[off + 2u64] = v; px[off + 3u64] = 255u8
+        }
+    }
+    // Single-column high-contrast scrollbar divider at x=620 inside the dark right gutter!
+    for y in 32..h {
+        let v: u8 = if (y / 8u32) % 2u32 == 0u32 { 200u8 } else { 20u8 }
+        for x in 618..622u32 {
+            let off = (y.to_u64() * wu + x.to_u64()) * 4u64
+            px[off] = v; px[off + 1u64] = v; px[off + 2u64] = v; px[off + 3u64] = 255u8
+        }
+    }
+    let img = image.Image { w, h, pixels: move px }
+    let roi = detect_content_roi(img)
+    assert roi.y >= 30u32 && roi.y <= 34u32
+    assert roi.x >= 96u32 && roi.x <= 116u32
+    assert roi.x + roi.w >= 524u32 && roi.x + roi.w <= 550u32
+}
+
+test "rot=180 and hflip tent transforms and coordinate unmapping roundtrip cleanly" {
+    // Paint a single bright patch in top-left of ROI (rx=20, ry=10, rw=160, rh=80) -> local (16..48, 8..32)
+    let w: u32 = 200
+    let h: u32 = 100
+    let px: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4u64, 0u8)
+    let wu = w.to_u64()
+    for y in 18..42u32 {
+        for x in 36..68u32 {
+            let off = (y.to_u64() * wu + x.to_u64()) * 4u64
+            px[off] = 255u8; px[off + 1u64] = 255u8; px[off + 2u64] = 255u8; px[off + 3u64] = 255u8
+        }
+    }
+    let img = image.Image { w, h, pixels: move px }
+
+    // 1. hflip=true, rot=0: local center (32, 20) moves to (160-32, 20) = (128, 20)
+    let rth = prep_yolo_tent_roi_ex(img, 20u32, 10u32, 160u32, 80u32, 0i32, true, 64u32, 64u32, 0.0f32)
+    assert rth.hflip
+    let cxh = rth.dx + 128.0 * rth.scale
+    let cyh = rth.dy + 20.0 * rth.scale
+    let samp_h = rth.data[cyh.to_u64() * 64u64 + cxh.to_u64()]
+    assert samp_h > 0.90
+    let uh = unmap_roi_box_ex(cxh, cyh, 32.0 * rth.scale, 24.0 * rth.scale, rth.scale, rth.dx, rth.dy, 20u32, 10u32, 160u32, 80u32, 0i32, true, 200.0, 100.0)
+    assert uh.x1 > 34.0 && uh.x1 < 38.0 && uh.x2 > 66.0 && uh.x2 < 70.0
+    assert uh.y1 > 16.0 && uh.y1 < 20.0 && uh.y2 > 40.0 && uh.y2 < 44.0
+
+    // 2. rot=180, hflip=false: local center (32, 20) moves to (160-32, 80-20) = (128, 60)
+    let rt180 = prep_yolo_tent_roi_ex(img, 20u32, 10u32, 160u32, 80u32, 180i32, false, 64u32, 64u32, 0.0f32)
+    assert rt180.rot == 180i32
+    let cx180 = rt180.dx + 128.0 * rt180.scale
+    let cy180 = rt180.dy + 60.0 * rt180.scale
+    let samp_180 = rt180.data[cy180.to_u64() * 64u64 + cx180.to_u64()]
+    assert samp_180 > 0.90
+    let u180 = unmap_roi_box_ex(cx180, cy180, 32.0 * rt180.scale, 24.0 * rt180.scale, rt180.scale, rt180.dx, rt180.dy, 20u32, 10u32, 160u32, 80u32, 180i32, false, 200.0, 100.0)
+    assert u180.x1 > 34.0 && u180.x1 < 38.0 && u180.x2 > 66.0 && u180.x2 < 70.0
+    assert u180.y1 > 16.0 && u180.y1 < 20.0 && u180.y2 > 40.0 && u180.y2 < 44.0
+
+    // 3. rot=180, hflip=true: local center (32, 20) -> hflip (128, 20) -> rot180 (32, 60)
+    let u180h = unmap_roi_box_ex(rt180.dx + 32.0 * rt180.scale, rt180.dy + 60.0 * rt180.scale, 32.0 * rt180.scale, 24.0 * rt180.scale, rt180.scale, rt180.dx, rt180.dy, 20u32, 10u32, 160u32, 80u32, 180i32, true, 200.0, 100.0)
+    assert u180h.x1 > 34.0 && u180h.x1 < 38.0 && u180h.x2 > 66.0 && u180h.x2 < 70.0
+    assert u180h.y1 > 16.0 && u180h.y1 < 20.0 && u180h.y2 > 40.0 && u180h.y2 < 44.0
+}
+
+test "hallucinated face shield over explicit anatomy is filtered while real face stays crisp" {
+    // Reproduces Scrawl #1 (0:14): fake manga109 FACE over confirmed buttocks + genuine adjacent face.
+    let exp: Vec<DetBox> = [
+        DetBox { kind: .Buttocks, conf: 0.83, rect: Rect { x1: 20.0, y1: 20.0, x2: 100.0, y2: 100.0 }, src: 0u8 }
+    ]
+    let sh: Vec<DetBox> = [
+        DetBox { kind: .Face, conf: 0.75, rect: Rect { x1: 16.0, y1: 18.0, x2: 86.0, y2: 96.0 } },
+        DetBox { kind: .Face, conf: 0.90, rect: Rect { x1: 120.0, y1: 20.0, x2: 170.0, y2: 80.0 } }
+    ]
+    let filtered = filter_hallucinated_face_shields(sh.clone(), exp.view_of())
+    assert filtered.len() == 1u64
+    assert filtered[0].rect.x1 == 120.0
+
+    // Verify apply_styled_censor ALSO guards directly against punching a hole through buttocks
+    let w: u32 = 180
+    let h: u32 = 120
+    let px: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4u64, 255u8)
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+            let v: u8 = if ((x / 2u32) + (y / 2u32)) % 2u32 == 0u32 { 0u8 } else { 255u8 }
+            px[idx] = v; px[idx + 1u64] = v; px[idx + 2u64] = v; px[idx + 3u64] = 255u8
+        }
+    }
+    let img = image.Image { w, h, pixels: move px }
+    let cfg = BlurConfig { blur_radius: 8u32, padding_px: 0i32, feather_px: 8u32, style: .Gaussian, debug_boxes: false }
+    let out = apply_styled_censor(img, exp.view_of(), sh.view_of(), cfg)
+    // Center of buttocks (60, 60) MUST be blurred (not punched clear by the hallucinated FACE!)
+    let center_px = out.pixels[(60u64 * w.to_u64() + 60u64) * 4u64]
+    assert center_px > 60u8 && center_px < 195u8
 }

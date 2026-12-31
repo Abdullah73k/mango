@@ -593,6 +593,11 @@ void shield_tray_set_state(int32_t active, int32_t paused, uint64_t regions_coun
     (void)regions_count;
 }
 
+void shield_tray_set_update(const char *available_version, int32_t ready_to_restart) {
+    (void)available_version;
+    (void)ready_to_restart;
+}
+
 int32_t shield_tray_poll_action(void) {
     for (;;) {
         uint32_t head = atomic_load_explicit(&g_action_head, memory_order_acquire);

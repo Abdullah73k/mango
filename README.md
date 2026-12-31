@@ -25,12 +25,12 @@ Click the download for your computer (no coding tools needed):
 
 | Computer | Direct Download | What's included |
 | --- | --- | --- |
-| **Mac** *(M1 / M2 / M3 / M4 / M5, macOS 15+)* | [**Download Mango for Mac (.dmg)**](https://github.com/Abdullah73k/mango/releases/download/v0.3.0/Mango-0.3.0-macos-arm64.dmg) | Full live screen blur, menu bar app, auto-updates, single-page & chapter blur |
-| **Windows** *(64-bit)* | [**Download Mango Installer (.exe)**](https://github.com/Abdullah73k/mango/releases/download/v0.3.0/Mango-0.3.0-windows-x86_64-setup.exe) · [Portable .zip](https://github.com/Abdullah73k/mango/releases/download/v0.3.0/Mango-0.3.0-windows-x86_64.zip) | Desktop app & single-page / chapter blur *(live screen blur coming soon)* |
-| **Linux** *(Intel/AMD 64-bit)* | [**Download .deb (Ubuntu/Debian)**](https://github.com/Abdullah73k/mango/releases/download/v0.3.0/Mango-0.3.0-linux-x86_64.deb) · [Portable .tar.gz](https://github.com/Abdullah73k/mango/releases/download/v0.3.0/Mango-0.3.0-linux-x86_64.tar.gz) | Desktop app & single-page / chapter blur *(live screen blur coming soon)* |
-| **Linux** *(ARM64)* | [**Download .deb (ARM64)**](https://github.com/Abdullah73k/mango/releases/download/v0.3.0/Mango-0.3.0-linux-arm64.deb) · [Portable .tar.gz](https://github.com/Abdullah73k/mango/releases/download/v0.3.0/Mango-0.3.0-linux-arm64.tar.gz) | Desktop app & single-page / chapter blur *(live screen blur coming soon)* |
+| **Mac** *(M1 / M2 / M3 / M4 / M5, macOS 15+)* | [**Download Mango for Mac (.dmg)**](https://github.com/Abdullah73k/mango/releases/download/v0.4.0/Mango-0.4.0-macos-arm64.dmg) | Full live screen blur, menu bar app, auto-updates, single-page & chapter blur |
+| **Windows** *(64-bit)* | [**Download Mango Installer (.exe)**](https://github.com/Abdullah73k/mango/releases/download/v0.4.0/Mango-0.4.0-windows-x86_64-setup.exe) · [Portable .zip](https://github.com/Abdullah73k/mango/releases/download/v0.4.0/Mango-0.4.0-windows-x86_64.zip) | Desktop app & single-page / chapter blur *(live screen blur coming soon)* |
+| **Linux** *(Intel/AMD 64-bit)* | [**Download .deb (Ubuntu/Debian)**](https://github.com/Abdullah73k/mango/releases/download/v0.4.0/Mango-0.4.0-linux-x86_64.deb) · [Portable .tar.gz](https://github.com/Abdullah73k/mango/releases/download/v0.4.0/Mango-0.4.0-linux-x86_64.tar.gz) | Desktop app & single-page / chapter blur *(live screen blur coming soon)* |
+| **Linux** *(ARM64)* | [**Download .deb (ARM64)**](https://github.com/Abdullah73k/mango/releases/download/v0.4.0/Mango-0.4.0-linux-arm64.deb) · [Portable .tar.gz](https://github.com/Abdullah73k/mango/releases/download/v0.4.0/Mango-0.4.0-linux-arm64.tar.gz) | Desktop app & single-page / chapter blur *(live screen blur coming soon)* |
 
-All downloads and checksums (`SHA256SUMS.txt`) are also listed on the [**v0.3.0 Releases page**](https://github.com/Abdullah73k/mango/releases/tag/v0.3.0).
+All downloads and checksums (`SHA256SUMS.txt`) are also listed on the [**v0.4.0 Releases page**](https://github.com/Abdullah73k/mango/releases/tag/v0.4.0).
 
 ---
 
@@ -73,27 +73,27 @@ Mango uses five small, free, open-source AI files (~75 MB total) so detection ru
 ## Step 3: Install & Open
 
 ### Mac
-1. Double-click **`Mango-0.3.0-macos-arm64.dmg`** and drag **Mango** into **Applications**.
+1. Double-click **`Mango-0.4.0-macos-arm64.dmg`** and drag **Mango** into **Applications**.
 2. Open **Mango** from Applications.
    - *If macOS says it couldn't verify the developer:* open **System Settings → Privacy & Security**, scroll down, and click **Open Anyway**.
 3. Click **Grant Screen Access** inside Mango's **Live Shield** tab and turn Mango on in System Settings.
-4. Open any manga in your browser or reader — Mango blurs explicit areas automatically as you scroll and runs quietly from your menu bar.
+4. Open any manga in your browser or reader — Mango blurs explicit areas automatically as you scroll, runs quietly from your menu bar, and notifies you automatically when a new update is ready.
 
 ### Windows
-1. Double-click **`Mango-0.3.0-windows-x86_64-setup.exe`** and follow the installer.
+1. Double-click **`Mango-0.4.0-windows-x86_64-setup.exe`** and follow the installer.
    - *If Windows SmartScreen appears:* click **More info → Run anyway**.
 2. Open **Mango** from the Start Menu.
 
 ### Linux
 - **Ubuntu / Debian:**
   ```sh
-  sudo apt install ./Mango-0.3.0-linux-x86_64.deb
+  sudo apt install ./Mango-0.4.0-linux-x86_64.deb
   mango
   ```
 - **Any Linux distro (portable `.tar.gz`):**
   ```sh
-  tar -xzf Mango-0.3.0-linux-x86_64.tar.gz
-  cd mango-0.3.0-linux-x86_64
+  tar -xzf Mango-0.4.0-linux-x86_64.tar.gz
+  cd mango-0.4.0-linux-x86_64
   ./install.sh
   mango
   ```
@@ -102,14 +102,14 @@ Mango uses five small, free, open-source AI files (~75 MB total) so detection ru
 
 ## Speed & Accuracy (Apple Silicon)
 
-Tested live while scrolling in Brave Browser and across 6,421 manga pages from 12 series:
+Tested live across 338 continuous-scroll viewport frames and 7,806 manga pages from 47 series:
 
 | Metric | Measured Result |
 | --- | --- |
-| Blur reaction speed | `~10 ms` end-to-end |
-| Scroll lock accuracy | `0.9 px` normal scroll · `2.0 px` fast flick |
-| Idle impact on laptop | `0%` CPU when still · `~186 MB` flat RAM |
-| False blurs on clean pages & shirtless men | `0 / 384` tested safe & action pages |
+| Fast pass latency (1280px ANE) | `12.9 ms` (`29.0 ms/page` avg across 7,806 pages) |
+| Continuous scroll flicker | `0.00%` drops · `0-frame` instant bounce-back restore |
+| Scroll lock speed | `0.12 ms/frame` · `0` stationary false wipes |
+| Clean SFW false-blur rate | `0.42%` stratified (`0%` Frieren, Monster, Haikyuu, JJK) |
 
 ---
 
@@ -151,12 +151,12 @@ blood pkg fetch
 ./scripts/fetch_models.sh
 
 # 3. Build installers
-./scripts/release-macos.sh            # Mac: dist/release/Mango-0.3.0-macos-arm64.dmg + .zip
-./scripts/release-linux.sh            # Linux: dist/release/Mango-0.3.0-linux-<arch>.deb + .tar.gz
+./scripts/release-macos.sh            # Mac: dist/release/Mango-0.4.0-macos-arm64.dmg + .zip
+./scripts/release-linux.sh            # Linux: dist/release/Mango-0.4.0-linux-<arch>.deb + .tar.gz
 ```
 
 ```powershell
-# Windows: build dist\release\Mango-0.3.0-windows-x86_64-setup.exe + .zip
+# Windows: build dist\release\Mango-0.4.0-windows-x86_64-setup.exe + .zip
 powershell -File scripts\release-windows.ps1
 ```
 

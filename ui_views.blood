@@ -66,6 +66,7 @@ pub enum AppMsg {
     ReloadModels
     CheckForUpdates
     InstallUpdate
+    DismissUpdateBanner
     IgnoreFrontmostApp
     IgnoreLastExternalApp
     RemoveIgnoredApp(u64)
@@ -151,6 +152,9 @@ pub struct UiAppState {
     pub upd_progress: i32 = 0i32
     pub upd_version: str = ""
     pub upd_message: str = ""
+    pub upd_banner_dismissed: bool = false
+    pub upd_silent_check: bool = false
+    pub upd_notified_ver: str = ""
 
     // Pending side-effects executed cleanly outside `update`
     pub dirty_config: bool = false
@@ -360,7 +364,8 @@ priv fn draw_sidebar(s: UiAppState, p: UiPalette, mut v: ui.View<AppMsg>) {
         draw_sidebar_nav_item(mut v, "nav_blur", "Blur Style", "circle.dotted", s.tab == .BlurStyle, false, p, AppMsg.SelectTab(.BlurStyle))
 
         draw_nav_group(mut v, "grp_sys", "System", p)
-        draw_sidebar_nav_item(mut v, "nav_sys", "Apps & System", "macwindow", s.tab == .AppsSystem, false, p, AppMsg.SelectTab(.AppsSystem))
+        let has_update_badge = s.upd_state == UPD_AVAILABLE || s.upd_state == UPD_READY_TO_RESTART
+        draw_sidebar_nav_item(mut v, "nav_sys", "Apps & System", "macwindow", s.tab == .AppsSystem, has_update_badge, p, AppMsg.SelectTab(.AppsSystem))
         draw_sidebar_nav_item(mut v, "nav_app", "Appearance", "paintbrush", s.tab == .Appearance, false, p, AppMsg.SelectTab(.Appearance))
 
         v.space()
@@ -417,7 +422,61 @@ priv fn draw_sidebar(s: UiAppState, p: UiPalette, mut v: ui.View<AppMsg>) {
             color: .Some(p.subtle)
         })
         v.row("ver_row", ui.Box { w: .Fill, h: .Hug, style: ver_pad }) { mut v =>
-            v.text("ver_lbl", "Version 0.3", ver_st)
+            v.text("ver_lbl", "Version ${MANGO_VERSION}", ver_st)
+        }
+    }
+}
+
+priv fn draw_update_banner(s: UiAppState, p: UiPalette, mut v: ui.View<AppMsg>) {
+    let ver_label = if s.upd_version.is_empty() { "A new version" } else { "Mango v${s.upd_version}" }
+    if s.upd_state == UPD_READY_TO_RESTART {
+        status_callout(
+            mut v,
+            "upd_banner_ready",
+            "${ver_label} is ready",
+            "The update is installed and verified. Restart Mango to finish.",
+            p.ok_signal,
+            p.ok_ink,
+            p
+        ) { mut v =>
+            themed_button(mut v, "btn_upd_b_rst", "Restart to update", .Primary, p, AppMsg.RestartApp)
+        }
+    } else if s.upd_state == UPD_DOWNLOADING {
+        status_callout(
+            mut v,
+            "upd_banner_dl",
+            "Downloading ${ver_label} (${s.upd_progress}%)…",
+            "Protection stays active while the update downloads in the background.",
+            p.ok_signal,
+            p.ok_ink,
+            p
+        ) { mut v =>
+            let _ = v
+        }
+    } else if s.upd_state == UPD_VERIFYING {
+        status_callout(
+            mut v,
+            "upd_banner_ver",
+            "Verifying ${ver_label}…",
+            "Checking SHA-256 checksum and code signature before installing.",
+            p.ok_signal,
+            p.ok_ink,
+            p
+        ) { mut v =>
+            let _ = v
+        }
+    } else if s.upd_state == UPD_AVAILABLE && !s.upd_banner_dismissed {
+        status_callout(
+            mut v,
+            "upd_banner_avail",
+            "${ver_label} is available",
+            "Install the latest accuracy, stability, and speed improvements.",
+            p.ok_signal,
+            p.ok_ink,
+            p
+        ) { mut v =>
+            themed_button(mut v, "btn_upd_b_inst", "Update now", .Primary, p, AppMsg.InstallUpdate)
+            themed_button(mut v, "btn_upd_b_lat", "Later", .Ghost, p, AppMsg.DismissUpdateBanner)
         }
     }
 }
@@ -622,7 +681,7 @@ priv fn draw_tab_detection(s: UiAppState, p: UiPalette, mut v: ui.View<AppMsg>) 
                 themed_switch(mut v, "sw_boob", s.config.detection.parts.breasts, p, AppMsg.TogglePartBreasts)
             }
             card_divider(mut v, "dp1", p)
-            setting_row(mut v, "p_side", "Side-profile chest", "", p) { mut v =>
+            setting_row(mut v, "p_side", "Side-profile breasts", "Exposed breasts viewed from the side (recommended on).", p) { mut v =>
                 themed_switch(mut v, "sw_side", s.config.detection.parts.side_boob, p, AppMsg.TogglePartSideBoob)
             }
             card_divider(mut v, "dp2", p)
@@ -774,7 +833,7 @@ priv fn draw_tab_apps_system(s: UiAppState, p: UiPalette, mut v: ui.View<AppMsg>
             let upd_sub = if s.upd_state == UPD_CHECKING {
                 "Checking for updates…"
             } else if s.upd_state == UPD_UP_TO_DATE {
-                "Version 0.3.0 is up to date."
+                "Version ${MANGO_VERSION} is up to date."
             } else if s.upd_state == UPD_AVAILABLE {
                 if s.upd_version.is_empty() { "A newer version is available." } else { "Version ${s.upd_version} is ready to download." }
             } else if s.upd_state == UPD_DOWNLOADING {
@@ -786,7 +845,7 @@ priv fn draw_tab_apps_system(s: UiAppState, p: UiPalette, mut v: ui.View<AppMsg>
             } else if s.upd_state == UPD_ERROR {
                 if s.upd_message.is_empty() { "Couldn't check for updates." } else { s.upd_message.clone() }
             } else {
-                "Version 0.3.0"
+                "Version ${MANGO_VERSION}"
             }
             setting_row(mut v, "s_upd", "Updates", upd_sub, p) { mut v =>
                 if s.upd_state == UPD_READY_TO_RESTART {
@@ -1085,6 +1144,7 @@ pub fn draw_app_main(wid: WinId, s: UiAppState, mut v: ui.View<AppMsg>) {
                 })
                 v.scroll("canvas", ui.Box { w: .Fill, h: .Fill, style: canvas_st }) { mut v =>
                     v.col("content", ui.Box { w: .Fill, h: .Hug, gap: 24.0 }) { mut v =>
+                        draw_update_banner(s, p, mut v)
                         match s.tab {
                             .LiveShield => draw_tab_live_shield(s, p, mut v)
                             .Detection => draw_tab_detection(s, p, mut v)

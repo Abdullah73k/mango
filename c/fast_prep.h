@@ -21,6 +21,12 @@ typedef struct FastPrepScratch {
     size_t   blur_tmp_cap;
     uint8_t *blur_tmp2;
     size_t   blur_tmp2_cap;
+    float   *tent_tmp;
+    size_t   tent_tmp_cap;
+    int32_t *tent_x0;
+    int32_t *tent_xn;
+    float   *tent_xw;
+    size_t   tent_x_cap;
 } FastPrepScratch;
 
 typedef struct FastLetterboxMeta {
@@ -32,6 +38,22 @@ typedef struct FastLetterboxMeta {
     uint32_t nw;
     uint32_t nh;
 } FastLetterboxMeta;
+
+typedef struct FastRoiMeta {
+    float    scale;
+    float    dx;
+    float    dy;
+    uint32_t dst_w;
+    uint32_t dst_h;
+    uint32_t nw;
+    uint32_t nh;
+    uint32_t rx;
+    uint32_t ry;
+    uint32_t roi_w;
+    uint32_t roi_h;
+    int32_t  rot;   /* 0 = upright, 90 = 90 deg CCW, 180 = 180 deg, 270 = 90 deg CW */
+    int32_t  hflip; /* 0 = normal, 1 = horizontal mirror of input ROI before rotation */
+} FastRoiMeta;
 
 /* Initialize / release scratch workspace. Safe to call destroy multiple times. */
 void fast_prep_scratch_init(FastPrepScratch *scratch);
@@ -90,6 +112,54 @@ int32_t fast_prep_yolo_letterbox(
     uint32_t           dst_size,
     float             *out_nchw,
     FastLetterboxMeta *out_meta
+);
+
+/*
+ * Zero-ringing separable Triangle (Tent) letterbox resizer matching PIL.Image.BILINEAR.
+ * Uses ARM64 NEON 4-tap FP32 horizontal + L2-resident streaming ring buffer + 4x4 in-register
+ * transpose on Apple Silicon, with a bit-exact portable C17 fallback on non-ARM64.
+ * Supports arbitrary sub-ROI (rx, ry, rw, rh), rotation in {0, 90 CCW, 180, 270 CW}, and
+ * horizontal mirror (hflip != 0, applied to the input ROI before rotation) directly into NCHW FP32.
+ * Returns 0 on success, <0 on error.
+ */
+int32_t fast_prep_yolo_tent_roi_ex(
+    FastPrepScratch *scratch,
+    const uint8_t   *src,
+    uint32_t         img_w,
+    uint32_t         img_h,
+    uint32_t         src_stride_bytes,
+    int32_t          is_bgra,
+    uint32_t         rx,
+    uint32_t         ry,
+    uint32_t         rw,
+    uint32_t         rh,
+    int32_t          rot,
+    int32_t          hflip,
+    uint32_t         dst_w,
+    uint32_t         dst_h,
+    float            pad_value,
+    float           *out_nchw,
+    FastRoiMeta     *out_meta
+);
+
+/* Convenience wrapper for fast_prep_yolo_tent_roi_ex with hflip == 0. */
+int32_t fast_prep_yolo_tent_roi(
+    FastPrepScratch *scratch,
+    const uint8_t   *src,
+    uint32_t         img_w,
+    uint32_t         img_h,
+    uint32_t         src_stride_bytes,
+    int32_t          is_bgra,
+    uint32_t         rx,
+    uint32_t         ry,
+    uint32_t         rw,
+    uint32_t         rh,
+    int32_t          rot,
+    uint32_t         dst_w,
+    uint32_t         dst_h,
+    float            pad_value,
+    float           *out_nchw,
+    FastRoiMeta     *out_meta
 );
 
 /*

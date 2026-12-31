@@ -1,9 +1,9 @@
 ; Inno Setup 6 installer manifest for Mango (Windows x86_64)
 ; Invoked by scripts/release-windows.ps1:
-;   iscc /DAppVersion=0.3.0 /DStageDir=... /DOutputDir=... /DIconFile=... packaging\windows\mango.iss
+;   iscc /DAppVersion=0.4.0 /DStageDir=... /DOutputDir=... /DIconFile=... packaging\windows\mango.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.3.0"
+  #define AppVersion "0.4.0"
 #endif
 
 [Setup]

@@ -74,7 +74,7 @@ fi
 
 export PATH="$HOME/.blood/bin:$PATH"
 VERSION="${MANGO_VERSION:-$(awk -F'"' '/^[[:space:]]*version:/ { print $2; exit }' "$ROOT/package.blood")}"
-VERSION="${VERSION:-0.3.0}"
+VERSION="${VERSION:-0.4.0}"
 BUILD_NUMBER="${MANGO_BUILD_NUMBER:-$(git -C "$ROOT" rev-list --count HEAD 2>/dev/null || echo 1)}"
 LSUI_VAL="false"
 [ "$AGENT_ONLY" = 1 ] && LSUI_VAL="true"

@@ -23,7 +23,8 @@ enum {
     SHIELD_ACTION_QUIT              = 4,
     SHIELD_ACTION_APP_ACTIVATED     = 5,
     SHIELD_ACTION_RESUME            = 6,
-    SHIELD_ACTION_HIDE_WINDOW       = 7
+    SHIELD_ACTION_HIDE_WINDOW       = 7,
+    SHIELD_ACTION_OPEN_UPDATES      = 8
 };
 
 /* ---- 1. Permissions, Relaunch, Bundle Resources, Signing & Launch-at-Login ---- */
@@ -118,6 +119,10 @@ int32_t shield_tray_init(void);
 
 /* Updates tray icon, status summary item, and toggle checkmark. Safe to call from any thread. */
 void shield_tray_set_state(int32_t active, int32_t paused, uint64_t regions_count);
+
+/* Shows or hides the menu bar "Update Available" / "Restart to Finish Update" item.
+ * Pass NULL or empty version to hide. Safe to call from any thread. */
+void shield_tray_set_update(const char *available_version, int32_t ready_to_restart);
 
 /* Pops the next queued SHIELD_ACTION_* from an atomic lock-free FIFO ring buffer (0 = none). */
 int32_t shield_tray_poll_action(void);

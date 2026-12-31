@@ -24,6 +24,7 @@ pub extern service ShieldSys {
 
     fn tray_init() -> i32 = "shield_tray_init";
     fn tray_set_state(active: i32, paused: i32, regions_count: u64) -> () = "shield_tray_set_state";
+    fn tray_set_update(available_version: std.ffi.CStr, ready_to_restart: i32) -> () = "shield_tray_set_update";
     fn tray_poll_action() -> i32 = "shield_tray_poll_action";
     fn tray_shutdown() -> () = "shield_tray_shutdown";
     fn set_dock_visible(visible: i32) -> i32 = "shield_set_dock_visible";
@@ -118,6 +119,7 @@ pub const TRAY_ACTION_QUIT: i32 = 4i32
 pub const TRAY_ACTION_APP_ACTIVATED: i32 = 5i32
 pub const TRAY_ACTION_RESUME: i32 = 6i32
 pub const TRAY_ACTION_HIDE_WINDOW: i32 = 7i32
+pub const TRAY_ACTION_OPEN_UPDATES: i32 = 8i32
 
 @derive(Copy, Show)
 pub struct EngineTelemetry {
@@ -167,6 +169,16 @@ pub fn shield_ipc_publish_status(json: str) needs { ShieldSys } {
             std.Malformed { .. } => return
         }
         ShieldSys.ipc_set_status_json(cstr)
+    }
+}
+
+pub fn shield_tray_notify_update(version: str, ready_to_restart: bool) needs { ShieldSys } {
+    provide { std.mem.Arena } {
+        let cver = std.ffi.CStr.from_str(version) catch {
+            std.Malformed { .. } => return
+        }
+        let r: i32 = if ready_to_restart { 1i32 } else { 0i32 }
+        ShieldSys.tray_set_update(cver, r)
     }
 }
 

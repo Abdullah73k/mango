@@ -1109,10 +1109,14 @@ int32_t shield_tray_poll_action(void) {
 @property (nonatomic, strong) NSStatusItem *statusItem;
 @property (nonatomic, strong) NSMenu *menu;
 @property (nonatomic, strong) NSMenuItem *statusSummaryItem;
+@property (nonatomic, strong) NSMenuItem *updateItem;
 @property (nonatomic, strong) NSMenuItem *toggleItem;
 @property (nonatomic, strong) NSMenuItem *pauseItem;
 @property (nonatomic, strong) NSMenuItem *openItem;
 @property (nonatomic, strong) NSMenuItem *quitItem;
+@property (nonatomic, copy)   NSString *baseToolTip;
+@property (nonatomic, copy)   NSString *updateVersion;
+@property (nonatomic, assign) BOOL updateReadyToRestart;
 @end
 
 @implementation ShieldTrayController
@@ -1120,6 +1124,11 @@ int32_t shield_tray_poll_action(void) {
 - (void)onOpenWindow:(id)sender {
     (void)sender;
     shield_action_push(SHIELD_ACTION_OPEN_WINDOW);
+}
+
+- (void)onOpenUpdates:(id)sender {
+    (void)sender;
+    shield_action_push(SHIELD_ACTION_OPEN_UPDATES);
 }
 
 - (void)onToggleProtection:(id)sender {
@@ -1181,15 +1190,16 @@ int32_t shield_tray_poll_action(void) {
         }
 
         if (paused) {
-            btn.toolTip = @"Mango — Paused";
+            self.baseToolTip = @"Mango — Paused";
         } else if (active && regionsCount > 0) {
-            btn.toolTip = [NSString stringWithFormat:@"Mango — Active (%llu shielded)",
-                           (unsigned long long)regionsCount];
+            self.baseToolTip = [NSString stringWithFormat:@"Mango — Active (%llu shielded)",
+                                (unsigned long long)regionsCount];
         } else if (active) {
-            btn.toolTip = @"Mango — Active";
+            self.baseToolTip = @"Mango — Active";
         } else {
-            btn.toolTip = @"Mango — Inactive";
+            self.baseToolTip = @"Mango — Inactive";
         }
+        [self syncUpdatePresentation];
     }
 
     if (self.statusSummaryItem) {
@@ -1213,6 +1223,41 @@ int32_t shield_tray_poll_action(void) {
     if (self.pauseItem) {
         self.pauseItem.title = paused ? @"Resume Now" : @"Pause for 5 Minutes";
     }
+}
+
+- (void)syncUpdatePresentation {
+    BOOL hasUpdate = (self.updateVersion && self.updateVersion.length > 0);
+    if (self.updateItem) {
+        if (hasUpdate) {
+            if (self.updateReadyToRestart) {
+                self.updateItem.title = [NSString stringWithFormat:@"Restart Mango to Finish Update (v%@)...",
+                                         self.updateVersion];
+            } else {
+                self.updateItem.title = [NSString stringWithFormat:@"Update Available (v%@)...",
+                                         self.updateVersion];
+            }
+            self.updateItem.hidden = NO;
+        } else {
+            self.updateItem.hidden = YES;
+        }
+    }
+    NSStatusBarButton *btn = self.statusItem.button;
+    if (btn) {
+        NSString *base = self.baseToolTip ?: @"Mango";
+        if (hasUpdate) {
+            btn.toolTip = self.updateReadyToRestart
+                ? [NSString stringWithFormat:@"%@ • Restart to finish update v%@", base, self.updateVersion]
+                : [NSString stringWithFormat:@"%@ • Update v%@ available", base, self.updateVersion];
+        } else {
+            btn.toolTip = base;
+        }
+    }
+}
+
+- (void)applyUpdateVersion:(NSString *)ver readyToRestart:(BOOL)ready {
+    self.updateVersion = (ver && ver.length > 0) ? ver : nil;
+    self.updateReadyToRestart = ready;
+    [self syncUpdatePresentation];
 }
 
 @end
@@ -1247,6 +1292,12 @@ int32_t shield_tray_init(void) {
                                                       keyEquivalent:@""];
             summary.enabled = NO;
 
+            NSMenuItem *updateItem = [[NSMenuItem alloc] initWithTitle:@"Update Available..."
+                                                                action:@selector(onOpenUpdates:)
+                                                         keyEquivalent:@""];
+            updateItem.target = ctrl;
+            updateItem.hidden = YES;
+
             NSMenuItem *openItem = [[NSMenuItem alloc] initWithTitle:@"Open Mango..."
                                                               action:@selector(onOpenWindow:)
                                                        keyEquivalent:@""];
@@ -1268,6 +1319,7 @@ int32_t shield_tray_init(void) {
             quitItem.target = ctrl;
 
             [menu addItem:summary];
+            [menu addItem:updateItem];
             [menu addItem:[NSMenuItem separatorItem]];
             [menu addItem:openItem];
             [menu addItem:toggleItem];
@@ -1280,6 +1332,7 @@ int32_t shield_tray_init(void) {
             ctrl.statusItem = item;
             ctrl.menu = menu;
             ctrl.statusSummaryItem = summary;
+            ctrl.updateItem = updateItem;
             ctrl.openItem = openItem;
             ctrl.toggleItem = toggleItem;
             ctrl.pauseItem = pauseItem;
@@ -1300,6 +1353,19 @@ void shield_tray_set_state(int32_t active, int32_t paused, uint64_t regions_coun
         @autoreleasepool {
             if (!g_tray) return;
             [g_tray applyStateActive:bActive paused:bPaused regionsCount:regions_count];
+        }
+    });
+}
+
+void shield_tray_set_update(const char *available_version, int32_t ready_to_restart) {
+    NSString *ver = (available_version && available_version[0] != '\0')
+        ? [NSString stringWithUTF8String:available_version]
+        : nil;
+    BOOL ready = (ready_to_restart != 0);
+    shield_run_main_async(^{
+        @autoreleasepool {
+            if (!g_tray) return;
+            [g_tray applyUpdateVersion:ver readyToRestart:ready];
         }
     });
 }

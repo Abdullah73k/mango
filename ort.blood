@@ -378,6 +378,114 @@ pub fn infer_booru_filtered(
     infer_booru_from_letterbox(handle, lb, img.w.to_f32(), img.h.to_f32(), conf_thresh, parts, want_seinen_fallback)?
 }
 
+pub fn infer_booru_from_roi(
+    handle: u64,
+    rt: RoiTensor,
+    img_w: f32,
+    img_h: f32,
+    conf_thresh: f32,
+    parts: DetectionParts
+) -> Vec<DetBox> needs { OrtSys } fails { PipelineError } {
+    if handle == 0u64 { return [] }
+    let in_len = rt.data.len()
+    let out: Vec<f32> = Vec.filled(30 * 8400 + 64, 0.0f32)
+    let out_cap = out.len()
+    let out_len: u64 = 0
+    let d0: i64 = 0
+    let d1: i64 = 0
+    let d2: i64 = 0
+    let rc = OrtSys.run_f32(
+        handle,
+        rt.data.view_of(),
+        in_len,
+        1, 3, rt.dst_h.to_i64(), rt.dst_w.to_i64(),
+        mut out.view_of_mut(),
+        out_cap,
+        mut out_len,
+        mut d0,
+        mut d1,
+        mut d2
+    )
+    if rc != 0 {
+        fail PipelineError.Inference { stage: "booru_roi", code: rc }
+    }
+    parse_booru_roi_ex(
+        out.view_of()[0..out_len],
+        d1.to_u64(),
+        d2.to_u64(),
+        rt.scale,
+        rt.dx,
+        rt.dy,
+        rt.rx,
+        rt.ry,
+        rt.roi_w,
+        rt.roi_h,
+        rt.rot,
+        rt.hflip,
+        img_w,
+        img_h,
+        conf_thresh,
+        parts
+    )
+}
+
+pub fn infer_nevermore_all_from_roi(
+    handle: u64,
+    rt: RoiTensor,
+    img_w: f32,
+    img_h: f32,
+    parts: DetectionParts,
+    fbr_thr: f32,
+    nip_thr: f32,
+    other_thr: f32
+) -> NevermoreAllOutput needs { OrtSys } fails { PipelineError } {
+    if handle == 0u64 {
+        return NevermoreAllOutput { explicit: [], male_chests: [], fchecks: [] }
+    }
+    let in_len = rt.data.len()
+    let out: Vec<f32> = Vec.filled(20 * 8400 + 64, 0.0f32)
+    let out_cap = out.len()
+    let out_len: u64 = 0
+    let d0: i64 = 0
+    let d1: i64 = 0
+    let d2: i64 = 0
+    let rc = OrtSys.run_f32(
+        handle,
+        rt.data.view_of(),
+        in_len,
+        1, 3, 640, 640,
+        mut out.view_of_mut(),
+        out_cap,
+        mut out_len,
+        mut d0,
+        mut d1,
+        mut d2
+    )
+    if rc != 0 {
+        fail PipelineError.Inference { stage: "nevermore_all", code: rc }
+    }
+    parse_nevermore_all_roi_ex(
+        out.view_of()[0..out_len],
+        d1.to_u64(),
+        d2.to_u64(),
+        rt.scale,
+        rt.dx,
+        rt.dy,
+        rt.rx,
+        rt.ry,
+        rt.roi_w,
+        rt.roi_h,
+        rt.rot,
+        rt.hflip,
+        img_w,
+        img_h,
+        parts,
+        fbr_thr,
+        nip_thr,
+        other_thr
+    )
+}
+
 pub fn infer_nevermore_male_chests(
     handle: u64,
     lb: LetterboxTensor,
@@ -455,6 +563,99 @@ pub fn infer_marco_balloons(handle: u64, img: image.Image, conf_thresh: f32) -> 
         lb.dy,
         img.w.to_f32(),
         img.h.to_f32(),
+        conf_thresh
+    )
+}
+
+pub fn infer_marco_balloons_from_roi(
+    handle: u64,
+    rt: RoiTensor,
+    img_w: f32,
+    img_h: f32,
+    conf_thresh: f32
+) -> Vec<DetBox> needs { OrtSys } fails { PipelineError } {
+    if handle == 0u64 { return [] }
+    let in_len = rt.data.len()
+    let out: Vec<f32> = Vec.filled(6 * 5000 + 64, 0.0f32)
+    let out_cap = out.len()
+    let out_len: u64 = 0
+    let d0: i64 = 0
+    let d1: i64 = 0
+    let d2: i64 = 0
+    let rc = OrtSys.run_f32(
+        handle,
+        rt.data.view_of(),
+        in_len,
+        1, 3, rt.dst_h.to_i64(), rt.dst_w.to_i64(),
+        mut out.view_of_mut(),
+        out_cap,
+        mut out_len,
+        mut d0,
+        mut d1,
+        mut d2
+    )
+    if rc != 0 {
+        fail PipelineError.Inference { stage: "marco_balloon_480_roi", code: rc }
+    }
+    parse_marco_balloons_roi(
+        out.view_of()[0..out_len],
+        d1.to_u64(),
+        d2.to_u64(),
+        rt.scale,
+        rt.dx,
+        rt.dy,
+        rt.rx,
+        rt.ry,
+        rt.roi_w,
+        rt.roi_h,
+        img_w,
+        img_h,
+        conf_thresh
+    )
+}
+
+pub fn infer_manga109_from_roi(
+    handle: u64,
+    rt: RoiTensor,
+    img_w: f32,
+    img_h: f32,
+    conf_thresh: f32
+) -> Vec<DetBox> needs { OrtSys } fails { PipelineError } {
+    let in_len = rt.data.len()
+    let out: Vec<f32> = Vec.filled(8 * 8400 + 64, 0.0f32)
+    let out_cap = out.len()
+    let out_len: u64 = 0
+    let d0: i64 = 0
+    let d1: i64 = 0
+    let d2: i64 = 0
+    let rc = OrtSys.run_f32(
+        handle,
+        rt.data.view_of(),
+        in_len,
+        1, 3, 640, 640,
+        mut out.view_of_mut(),
+        out_cap,
+        mut out_len,
+        mut d0,
+        mut d1,
+        mut d2
+    )
+    if rc != 0 {
+        fail PipelineError.Inference { stage: "manga109_yolo_roi", code: rc }
+    }
+    parse_manga109_roi(
+        out.view_of()[0..out_len],
+        d1.to_u64(),
+        d2.to_u64(),
+        rt.scale,
+        rt.dx,
+        rt.dy,
+        rt.rx,
+        rt.ry,
+        rt.roi_w,
+        rt.roi_h,
+        img_w,
+        img_h,
         conf_thresh
     )
 }

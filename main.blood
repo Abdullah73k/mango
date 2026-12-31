@@ -46,7 +46,7 @@ priv fn replace_ext_jpg(name: str) -> str {
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(
-        "Mango 0.3.0 — ultra-fast native cross-platform manga explicit-region blur shield (Blood v0.0.25)\n\n"
+        "Mango 0.4.0 — ultra-fast native cross-platform manga explicit-region blur shield (Blood v0.0.25)\n\n"
     )?
     std.sys.Stdio.write_out("Usage:\n")?
     std.sys.Stdio.write_out("  mango                                 Launch native desktop shield & settings UI\n")?
@@ -650,7 +650,7 @@ pub fn run_non_gui_cli(args: Vec<str>) -> u8 needs { mango.OrtSys, mango.ShieldS
         return 0
     }
     if cmd == "version" || cmd == "--version" || cmd == "-V" {
-        write_line("Mango 0.3.0\n")
+        write_line("Mango 0.4.0\n")
         return 0
     }
     if cmd == "--probe-screen-access" {

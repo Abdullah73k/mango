@@ -54,7 +54,7 @@ done
 
 export PATH="$HOME/.blood/bin:$PATH"
 VERSION="${MANGO_VERSION:-$(awk -F'"' '/^[[:space:]]*version:/ { print $2; exit }' "$ROOT/package.blood")}"
-VERSION="${VERSION:-0.3.0}"
+VERSION="${VERSION:-0.4.0}"
 
 SIGN_IDENTITY="${MANGO_SIGN_IDENTITY:-}"
 SIGN_KEYCHAIN="${MANGO_SIGN_KEYCHAIN:-}"

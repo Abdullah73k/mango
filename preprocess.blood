@@ -8,6 +8,364 @@ pub struct LetterboxTensor {
     pub size: u32
 }
 
+pub struct RoiTensor {
+    pub data: Vec<f32>
+    pub scale: f32
+    pub dx: f32
+    pub dy: f32
+    pub dst_w: u32
+    pub dst_h: u32
+    pub rx: u32
+    pub ry: u32
+    pub roi_w: u32
+    pub roi_h: u32
+    pub rot: i32
+    pub hflip: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct ContentRoi {
+    pub x: u32
+    pub y: u32
+    pub w: u32
+    pub h: u32
+}
+
+/// Auto-detect manga content ROI on landscape desktop/browser captures by stripping top
+/// browser chrome and left/right uniform reader gutters (including behind thin sidebars).
+pub fn detect_content_roi(img: image.Image) -> ContentRoi {
+    let w = img.w
+    let h = img.h
+    if w <= h || w < 256u32 || h < 256u32 {
+        return ContentRoi { x: 0u32, y: 0u32, w, h }
+    }
+    let pixels = img.pixels.view_of()
+    let wu = w.to_u64()
+
+    let top_y: u32 = 0u32
+    let max_top = (h.to_f32() * 0.16).to_u32()
+    let ref_x = (w.to_f32() * 0.04).to_u64()
+    let rstep = if h / 32u32 > 0u32 { h / 32u32 } else { 1u32 }
+    let ref_sum: f32 = 0.0
+    let ref_sum2: f32 = 0.0
+    let ref_cnt: u32 = 0u32
+    let y0 = (h.to_f32() * 0.25).to_u32()
+    let y1 = (h.to_f32() * 0.75).to_u32()
+    let yy = y0
+    while yy < y1 {
+        let off = (yy.to_u64() * wu + ref_x) * 4u64
+        let l = (pixels[off].to_f32() + 2.0 * pixels[off + 1u64].to_f32() + pixels[off + 2u64].to_f32()) * 0.25
+        ref_sum += l
+        ref_sum2 += l * l
+        ref_cnt += 1u32
+        yy += rstep
+    }
+    if ref_cnt > 0u32 {
+        let rm = ref_sum / ref_cnt.to_f32()
+        let rv = (ref_sum2 / ref_cnt.to_f32()) - rm * rm
+        let rstd = if rv > 0.0 { std.f32.sqrt(rv) } else { 0.0 }
+        if rstd < 3.0 {
+            let last_chrome: u32 = 0u32
+            for y in 0..max_top {
+                let off = (y.to_u64() * wu + ref_x) * 4u64
+                let l = (pixels[off].to_f32() + 2.0 * pixels[off + 1u64].to_f32() + pixels[off + 2u64].to_f32()) * 0.25
+                let diff = if l >= rm { l - rm } else { rm - l }
+                if diff > 6.0 { last_chrome = y + 1u32 }
+            }
+            if last_chrome >= (h.to_f32() * 0.03).to_u32() && last_chrome <= max_top {
+                top_y = last_chrome
+            }
+        }
+    }
+
+    let rem_h = h - top_y
+    let ys0 = top_y + (rem_h.to_f32() * 0.06).to_u32()
+    let ys1 = h - (rem_h.to_f32() * 0.06).to_u32()
+    if ys1 <= ys0 + 16u32 {
+        return ContentRoi { x: 0u32, y: top_y, w, h: rem_h }
+    }
+    let ystep = if (ys1 - ys0) / 36u32 > 0u32 { (ys1 - ys0) / 36u32 } else { 1u32 }
+    let xstep = if w / 320u32 > 4u32 { w / 320u32 } else { 4u32 }
+    let nx_raw = w / xstep
+    let nx = if nx_raw > 512u32 { 512u32 } else { nx_raw }
+    if nx < 32u32 {
+        return ContentRoi { x: 0u32, y: top_y, w, h: rem_h }
+    }
+
+    let col_std: Vec<f32> = Vec.filled(nx.to_u64(), 0.0f32)
+    for xi in 0..nx {
+        let sx = xi * xstep + xstep / 2u32
+        let x = if sx >= w { w - 1u32 } else { sx }
+        let sum: f32 = 0.0
+        let sum2: f32 = 0.0
+        let cnt: u32 = 0u32
+        let yc = ys0
+        while yc < ys1 {
+            let off = (yc.to_u64() * wu + x.to_u64()) * 4u64
+            let l = (pixels[off].to_f32() + 2.0 * pixels[off + 1u64].to_f32() + pixels[off + 2u64].to_f32()) * 0.25
+            sum += l
+            sum2 += l * l
+            cnt += 1u32
+            yc += ystep
+        }
+        let m = if cnt > 0u32 { sum / cnt.to_f32() } else { 0.0 }
+        let v = if cnt > 0u32 { (sum2 / cnt.to_f32()) - m * m } else { 0.0 }
+        col_std[xi.to_u64()] = if v > 0.0 { std.f32.sqrt(v) } else { 0.0 }
+    }
+
+    // Require sustained content (>= 3 of 4 consecutive cols with std >= 4.0) so 1-2 col browser
+    // scrollbars, thin sidebar icons, or window dividers never trap the gutter scan.
+    let lx: u32 = 0u32
+    let max_l = (nx.to_f32() * 0.12).to_u32()
+    for xi in 0..nx {
+        if xi > max_l || xi + 2u32 >= nx / 3u32 { break }
+        if col_std[xi.to_u64()] < 3.5 &&
+            col_std[(xi + 1u32).to_u64()] < 3.5 &&
+            col_std[(xi + 2u32).to_u64()] < 3.5 {
+            lx = xi
+            break
+        }
+    }
+    while lx + 3u32 < nx / 3u32 {
+        let a0: u32 = if col_std[lx.to_u64()] >= 4.0 { 1u32 } else { 0u32 }
+        let a1: u32 = if col_std[(lx + 1u32).to_u64()] >= 4.0 { 1u32 } else { 0u32 }
+        let a2: u32 = if col_std[(lx + 2u32).to_u64()] >= 4.0 { 1u32 } else { 0u32 }
+        let a3: u32 = if col_std[(lx + 3u32).to_u64()] >= 4.0 { 1u32 } else { 0u32 }
+        if a0 + a1 + a2 + a3 >= 3u32 { break }
+        lx += 1u32
+    }
+
+    let rx: u32 = nx - 1u32
+    let max_r = (nx.to_f32() * 0.15).to_u32()
+    let r_lim = if nx > max_r + 1u32 { nx - 1u32 - max_r } else { nx / 2u32 + 2u32 }
+    let xi_r = nx - 1u32
+    while xi_r > r_lim && xi_r > nx / 2u32 + 2u32 {
+        if col_std[xi_r.to_u64()] < 3.5 &&
+            col_std[(xi_r - 1u32).to_u64()] < 3.5 &&
+            col_std[(xi_r - 2u32).to_u64()] < 3.5 {
+            rx = xi_r
+            break
+        }
+        xi_r -= 1u32
+    }
+    let rx_floor = (nx * 55u32) / 100u32
+    while rx > rx_floor && rx >= 3u32 {
+        let a0: u32 = if col_std[rx.to_u64()] >= 4.0 { 1u32 } else { 0u32 }
+        let a1: u32 = if col_std[(rx - 1u32).to_u64()] >= 4.0 { 1u32 } else { 0u32 }
+        let a2: u32 = if col_std[(rx - 2u32).to_u64()] >= 4.0 { 1u32 } else { 0u32 }
+        let a3: u32 = if col_std[(rx - 3u32).to_u64()] >= 4.0 { 1u32 } else { 0u32 }
+        if a0 + a1 + a2 + a3 >= 3u32 { break }
+        rx -= 1u32
+    }
+
+    let cx0 = if lx > 2u32 { (lx - 2u32) * xstep } else { 0u32 }
+    let cx1_raw = if rx + 3u32 < nx { (rx + 3u32) * xstep } else { w }
+    let cx1 = if cx1_raw > w { w } else { cx1_raw }
+    if cx1 > cx0 + w / 3u32 && (cx1 - cx0) < (w.to_f32() * 0.96).to_u32() {
+        return ContentRoi { x: cx0, y: top_y, w: cx1 - cx0, h: rem_h }
+    }
+    ContentRoi { x: 0u32, y: top_y, w, h: rem_h }
+}
+
+/// Zero-ringing separable Triangle (Tent) letterbox resizer matching PIL.Image.BILINEAR.
+/// Supports sub-ROI `(rx, ry, rw, rh)`, `rot` in `{0, 90 (CCW), 180, 270 (CW)}`, and
+/// horizontal mirror `hflip` (applied to the input ROI before rotation) directly into NCHW f32.
+pub fn prep_yolo_tent_roi_ex(
+    img: image.Image,
+    rx: u32,
+    ry: u32,
+    rw: u32,
+    rh: u32,
+    rot: i32,
+    hflip: bool,
+    dst_w: u32,
+    dst_h: u32,
+    pad_val: f32
+) -> RoiTensor {
+    let norm_rot = if rot == 90i32 || rot == 180i32 || rot == 270i32 { rot } else { 0i32 }
+    let swap_wh = norm_rot == 90i32 || norm_rot == 270i32
+    let src_w = if swap_wh { rh } else { rw }
+    let src_h = if swap_wh { rw } else { rh }
+
+    let scale = std.f32.min(dst_w.to_f32() / src_w.to_f32(), dst_h.to_f32() / src_h.to_f32())
+    let nw_r = std.f32.round(src_w.to_f32() * scale).to_u32()
+    let nh_r = std.f32.round(src_h.to_f32() * scale).to_u32()
+    let nw = if nw_r < 1u32 { 1u32 } else if nw_r > dst_w { dst_w } else { nw_r }
+    let nh = if nh_r < 1u32 { 1u32 } else if nh_r > dst_h { dst_h } else { nh_r }
+    let dx_u = (dst_w - nw) / 2u32
+    let dy_u = (dst_h - nh) / 2u32
+
+    let ow_img = if swap_wh { nh } else { nw }
+    let oh_img = if swap_wh { nw } else { nh }
+
+    let plane = dst_w.to_u64() * dst_h.to_u64()
+    let out: Vec<f32> = Vec.filled(plane * 3u64, pad_val)
+    let pixels = img.pixels.view_of()
+    let wu = img.w.to_u64()
+
+    // Pass 1: Horizontal separable Tent filter (rw -> ow_img)
+    let x_ratio = rw.to_f32() / ow_img.to_f32()
+    let x_sup = if x_ratio > 1.0 { x_ratio } else { 1.0 }
+    let x_inv_sup = 1.0 / x_sup
+    let max_k: u64 = 64u64
+    let x0_arr: Vec<u32> = Vec.filled(ow_img.to_u64(), 0u32)
+    let xn_arr: Vec<u32> = Vec.filled(ow_img.to_u64(), 1u32)
+    let xw_arr: Vec<f32> = Vec.filled(ow_img.to_u64() * max_k, 0.0f32)
+
+    for ox in 0..ow_img {
+        let center = (ox.to_f32() + 0.5) * x_ratio
+        let xmin_f = std.f32.floor(center - x_sup)
+        let xmax_f = std.f32.ceil(center + x_sup)
+        let xmin = if xmin_f < 0.0 { 0u32 } else { xmin_f.to_u32() }
+        let xmax_c = if xmax_f > rw.to_f32() { rw } else if xmax_f < 1.0 { 1u32 } else { xmax_f.to_u32() }
+        let xmax = if xmax_c <= xmin { xmin + 1u32 } else { xmax_c }
+        let cnt_raw = xmax - xmin
+        let cnt = if cnt_raw > 64u32 { 64u32 } else { cnt_raw }
+        let oxu = ox.to_u64()
+        x0_arr[oxu] = xmin
+        xn_arr[oxu] = cnt
+        let wbase = oxu * max_k
+        let wsum: f32 = 0.0
+        for k in 0..cnt {
+            let d_raw = ((xmin + k).to_f32() + 0.5 - center) * x_inv_sup
+            let d = if d_raw < 0.0 { -d_raw } else { d_raw }
+            let w = if d < 1.0 { 1.0 - d } else { 0.0 }
+            xw_arr[wbase + k.to_u64()] = w
+            wsum += w
+        }
+        let inv = if wsum > 0.00000001 { 1.0 / (wsum * 255.0) } else { 1.0 / 255.0 }
+        for k in 0..cnt {
+            xw_arr[wbase + k.to_u64()] = xw_arr[wbase + k.to_u64()] * inv
+        }
+    }
+
+    let tmp: Vec<f32> = Vec.filled(rh.to_u64() * ow_img.to_u64() * 3u64, 0.0f32)
+    let owu = ow_img.to_u64()
+    for y in 0..rh {
+        let srow = ((ry + y).to_u64() * wu + rx.to_u64()) * 4u64
+        let trow = y.to_u64() * owu * 3u64
+        for ox in 0..ow_img {
+            let oxu = ox.to_u64()
+            let x0 = x0_arr[oxu]
+            let cnt = xn_arr[oxu]
+            let wbase = oxu * max_k
+            let sr: f32 = 0.0
+            let sg: f32 = 0.0
+            let sb: f32 = 0.0
+            let p = srow + x0.to_u64() * 4u64
+            for k in 0..cnt {
+                let w = xw_arr[wbase + k.to_u64()]
+                sr += pixels[p].to_f32() * w
+                sg += pixels[p + 1u64].to_f32() * w
+                sb += pixels[p + 2u64].to_f32() * w
+                p += 4u64
+            }
+            let toff = trow + oxu * 3u64
+            tmp[toff] = sr
+            tmp[toff + 1u64] = sg
+            tmp[toff + 2u64] = sb
+        }
+    }
+
+    // Pass 2: Vertical separable Tent filter (rh -> oh_img) + optional rotation into NCHW
+    let y_ratio = rh.to_f32() / oh_img.to_f32()
+    let y_sup = if y_ratio > 1.0 { y_ratio } else { 1.0 }
+    let y_inv_sup = 1.0 / y_sup
+    let yw: Vec<f32> = Vec.filled(max_k, 0.0f32)
+    let dwu = dst_w.to_u64()
+    let tstep = owu * 3u64
+
+    for oy in 0..oh_img {
+        let center = (oy.to_f32() + 0.5) * y_ratio
+        let ymin_f = std.f32.floor(center - y_sup)
+        let ymax_f = std.f32.ceil(center + y_sup)
+        let ymin = if ymin_f < 0.0 { 0u32 } else { ymin_f.to_u32() }
+        let ymax_c = if ymax_f > rh.to_f32() { rh } else if ymax_f < 1.0 { 1u32 } else { ymax_f.to_u32() }
+        let ymax = if ymax_c <= ymin { ymin + 1u32 } else { ymax_c }
+        let cnt_raw = ymax - ymin
+        let cnt = if cnt_raw > 64u32 { 64u32 } else { cnt_raw }
+        let wsum: f32 = 0.0
+        for k in 0..cnt {
+            let d_raw = ((ymin + k).to_f32() + 0.5 - center) * y_inv_sup
+            let d = if d_raw < 0.0 { -d_raw } else { d_raw }
+            let w = if d < 1.0 { 1.0 - d } else { 0.0 }
+            yw[k.to_u64()] = w
+            wsum += w
+        }
+        let inv = if wsum > 0.00000001 { 1.0 / wsum } else { 1.0 }
+        for k in 0..cnt {
+            yw[k.to_u64()] = yw[k.to_u64()] * inv
+        }
+
+        for ox in 0..ow_img {
+            let sr: f32 = 0.0
+            let sg: f32 = 0.0
+            let sb: f32 = 0.0
+            let tp = (ymin.to_u64() * owu + ox.to_u64()) * 3u64
+            for k in 0..cnt {
+                let w = yw[k.to_u64()]
+                sr += tmp[tp] * w
+                sg += tmp[tp + 1u64] * w
+                sb += tmp[tp + 2u64] * w
+                tp += tstep
+            }
+            let ux = if hflip { ow_img - 1u32 - ox } else { ox }
+            let fx = if norm_rot == 90i32 {
+                dx_u + oy
+            } else if norm_rot == 270i32 {
+                dx_u + (oh_img - 1u32 - oy)
+            } else if norm_rot == 180i32 {
+                dx_u + (ow_img - 1u32 - ux)
+            } else {
+                dx_u + ux
+            }
+            let fy = if norm_rot == 90i32 {
+                dy_u + (ow_img - 1u32 - ux)
+            } else if norm_rot == 270i32 {
+                dy_u + ux
+            } else if norm_rot == 180i32 {
+                dy_u + (oh_img - 1u32 - oy)
+            } else {
+                dy_u + oy
+            }
+            let idx = fy.to_u64() * dwu + fx.to_u64()
+            out[idx] = sr
+            out[plane + idx] = sg
+            out[plane * 2u64 + idx] = sb
+        }
+    }
+
+    RoiTensor {
+        data: move out,
+        scale,
+        dx: dx_u.to_f32(),
+        dy: dy_u.to_f32(),
+        dst_w,
+        dst_h,
+        rx,
+        ry,
+        roi_w: rw,
+        roi_h: rh,
+        rot: norm_rot,
+        hflip
+    }
+}
+
+/// Convenience wrapper for `prep_yolo_tent_roi_ex` with `hflip = false`.
+pub fn prep_yolo_tent_roi(
+    img: image.Image,
+    rx: u32,
+    ry: u32,
+    rw: u32,
+    rh: u32,
+    rot: i32,
+    dst_w: u32,
+    dst_h: u32,
+    pad_val: f32
+) -> RoiTensor {
+    prep_yolo_tent_roi_ex(img, rx, ry, rw, rh, rot, false, dst_w, dst_h, pad_val)
+}
+
 priv fn sample_rgb_area(pixels: [u8], w: u32, h: u32, sx0: f32, sy0: f32, sx1: f32, sy1: f32) -> (f32, f32, f32) {
     let fw = w.to_f32()
     let fh = h.to_f32()
@@ -42,75 +400,16 @@ priv fn sample_rgb_area(pixels: [u8], w: u32, h: u32, sx0: f32, sy0: f32, sx1: f
     (sr * inv, sg * inv, sb * inv)
 }
 
-/// Square white-padded anti-aliased NCHW f32 tensor in [0, 1] for Stage 0 (`anime_dbrating`, 384x384).
+/// Square white-padded zero-ringing Tent NCHW f32 tensor in [0, 1] for Stage 0 (`anime_rating`, 384x384).
 pub fn prep_imagenet_square(img: image.Image, size: u32) -> Vec<f32> {
-    let w = img.w
-    let h = img.h
-    let side = if w > h { w } else { h }
-    let ox = ((side - w) / 2).to_f32()
-    let oy = ((side - h) / 2).to_f32()
-    let step = side.to_f32() / size.to_f32()
-    let plane = size.to_u64() * size.to_u64()
-    let out: Vec<f32> = Vec.filled(plane * 3, 1.0f32)
-    let inv255: f32 = 1.0 / 255.0
-
-    let pixels = img.pixels.view_of()
-    let wf = w.to_f32()
-    let hf = h.to_f32()
-    for y in 0..size {
-        let sy0 = y.to_f32() * step - oy
-        let sy1 = (y + 1).to_f32() * step - oy
-        let row_off = y.to_u64() * size.to_u64()
-        for x in 0..size {
-            let sx0 = x.to_f32() * step - ox
-            let sx1 = (x + 1).to_f32() * step - ox
-            if sx1 <= 0.0 || sy1 <= 0.0 || sx0 >= wf || sy0 >= hf {
-                continue
-            }
-            let rgb = sample_rgb_area(pixels, w, h, sx0, sy0, sx1, sy1)
-            let idx = row_off + x.to_u64()
-            out[idx] = rgb.0 * inv255
-            out[plane + idx] = rgb.1 * inv255
-            out[plane * 2 + idx] = rgb.2 * inv255
-        }
-    }
-    out
+    let rt = prep_yolo_tent_roi(img, 0u32, 0u32, img.w, img.h, 0i32, size, size, 1.0f32)
+    move rt.data
 }
 
-/// Aspect-preserving gray (114) anti-aliased letterbox NCHW f32 tensor in [0, 1] for arbitrary (dst_w, dst_h).
+/// Aspect-preserving gray (114) zero-ringing Tent letterbox NCHW f32 tensor in [0, 1] for arbitrary (dst_w, dst_h).
 pub fn prep_yolo_letterbox_wh(img: image.Image, dst_w: u32, dst_h: u32) -> LetterboxTensor {
-    let w = img.w
-    let h = img.h
-    let scale = std.f32.min(dst_w.to_f32() / w.to_f32(), dst_h.to_f32() / h.to_f32())
-    let nw = std.f32.round(w.to_f32() * scale).to_u32()
-    let nh = std.f32.round(h.to_f32() * scale).to_u32()
-    let dx_u = (dst_w - nw) / 2
-    let dy_u = (dst_h - nh) / 2
-    let dx = dx_u.to_f32()
-    let dy = dy_u.to_f32()
-
-    let plane = dst_w.to_u64() * dst_h.to_u64()
-    let pad_val: f32 = 114.0 / 255.0
-    let out: Vec<f32> = Vec.filled(plane * 3, pad_val)
-    let inv_scale = 1.0 / scale
-    let inv255: f32 = 1.0 / 255.0
-    let pixels = img.pixels.view_of()
-
-    for y in 0..nh {
-        let sy0 = y.to_f32() * inv_scale
-        let sy1 = (y + 1).to_f32() * inv_scale
-        let dst_y = (dy_u + y).to_u64() * dst_w.to_u64()
-        for x in 0..nw {
-            let sx0 = x.to_f32() * inv_scale
-            let sx1 = (x + 1).to_f32() * inv_scale
-            let rgb = sample_rgb_area(pixels, w, h, sx0, sy0, sx1, sy1)
-            let idx = dst_y + (dx_u + x).to_u64()
-            out[idx] = rgb.0 * inv255
-            out[plane + idx] = rgb.1 * inv255
-            out[plane * 2 + idx] = rgb.2 * inv255
-        }
-    }
-    LetterboxTensor { data: move out, scale, dx, dy, size: dst_w }
+    let rt = prep_yolo_tent_roi(img, 0u32, 0u32, img.w, img.h, 0i32, dst_w, dst_h, 114.0 / 255.0)
+    LetterboxTensor { data: move rt.data, scale: rt.scale, dx: rt.dx, dy: rt.dy, size: dst_w }
 }
 
 /// Aspect-preserving gray (114) anti-aliased letterbox NCHW f32 tensor in [0, 1] for YOLO detectors.

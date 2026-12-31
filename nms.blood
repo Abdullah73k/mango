@@ -91,6 +91,65 @@ pub fn nms_boxes(move dets: Vec<DetBox>, iou_thresh: f32, same_kind_only: bool) 
     kept
 }
 
+/// Non-destructive cross-model Enclosing Box-Union Merge:
+/// Merges overlapping detections into their enclosing union when `IoU > iou_thresh` OR
+/// `containment >= 0.65 && IoU >= 0.15` (capped at `1.55x max_area`), preserving booru
+/// provenance (`src == 0`) so tight nipple/nevermore boxes never suppress larger anatomy boxes.
+pub fn merge_boxes(move dets: Vec<DetBox>, iou_thresh: f32) -> Vec<DetBox> {
+    dets.sort_by { a, b =>
+        if b.conf > a.conf { .Greater } else if b.conf < a.conf { .Less } else { .Equal }
+    }
+    let kept: Vec<DetBox> = []
+    for i in 0..dets.len() {
+        let c = dets[i]
+        let ac = c.rect.area() + 0.000001
+        let merged = for j in 0..kept.len() {
+            let k = kept[j]
+            let inter = rect_inter(k.rect, c.rect)
+            if inter <= 0.0 { continue }
+            let ak = k.rect.area() + 0.000001
+            let ov = inter / (ak + ac - inter)
+            let cont = inter / std.f32.min(ac, ak)
+            if ov > iou_thresh || (cont >= 0.65 && ov >= 0.15) {
+                let ux1 = std.f32.min(k.rect.x1, c.rect.x1)
+                let uy1 = std.f32.min(k.rect.y1, c.rect.y1)
+                let ux2 = std.f32.max(k.rect.x2, c.rect.x2)
+                let uy2 = std.f32.max(k.rect.y2, c.rect.y2)
+                let uarea = (ux2 - ux1) * (uy2 - uy1)
+                let max_a = std.f32.max(ac, ak)
+                if uarea <= max_a * 1.55 {
+                    let nconf = if c.conf > k.conf { c.conf } else { k.conf }
+                    let nsrc = if c.src == 0u8 { 0u8 } else { k.src }
+                    kept[j] = DetBox {
+                        kind: k.kind,
+                        conf: nconf,
+                        rect: Rect { x1: ux1, y1: uy1, x2: ux2, y2: uy2 },
+                        src: nsrc
+                    }
+                    break true
+                } else if ov > iou_thresh {
+                    if ac > ak * 1.15 && c.conf >= 0.30 {
+                        let nsrc = if c.src == 0u8 { 0u8 } else { k.src }
+                        kept[j] = DetBox {
+                            kind: k.kind,
+                            conf: k.conf,
+                            rect: c.rect,
+                            src: nsrc
+                        }
+                    }
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if !merged {
+            kept.push(c)
+        }
+    }
+    kept
+}
+
 /// Parse YOLOv8/11 `[1, 4+C, N]` output for `booru` (`aa11` / `aa24`) explicit anatomy respecting `parts`.
 pub fn parse_booru_filtered(
     raw: [f32],
@@ -357,13 +416,398 @@ pub fn rect_has_below(upper: Rect, below: [Rect], x_factor: f32, y_factor: f32) 
     false
 }
 
+/// Unmap a YOLO box `(cx, cy, bw, bh)` from a rotated/mirrored sub-ROI tensor back to full image coordinates.
+pub fn unmap_roi_box_ex(
+    cx: f32,
+    cy: f32,
+    bw: f32,
+    bh: f32,
+    scale: f32,
+    dx: f32,
+    dy: f32,
+    rx: u32,
+    ry: u32,
+    roi_w: u32,
+    roi_h: u32,
+    rot: i32,
+    hflip: bool,
+    img_w: f32,
+    img_h: f32
+) -> Rect {
+    let inv = 1.0 / scale
+    let ux1 = (cx - bw * 0.5 - dx) * inv
+    let uy1 = (cy - bh * 0.5 - dy) * inv
+    let ux2 = (cx + bw * 0.5 - dx) * inv
+    let uy2 = (cy + bh * 0.5 - dy) * inv
+    let (x1_r, y1, x2_r, y2) = if rot == 90i32 {
+        let a = roi_w.to_f32() - uy1
+        let b = roi_w.to_f32() - uy2
+        (std.f32.min(a, b), std.f32.min(ux1, ux2), std.f32.max(a, b), std.f32.max(ux1, ux2))
+    } else if rot == 270i32 {
+        let a = roi_h.to_f32() - ux1
+        let b = roi_h.to_f32() - ux2
+        (std.f32.min(uy1, uy2), std.f32.min(a, b), std.f32.max(uy1, uy2), std.f32.max(a, b))
+    } else if rot == 180i32 {
+        let a = roi_w.to_f32() - ux1
+        let b = roi_w.to_f32() - ux2
+        let c = roi_h.to_f32() - uy1
+        let d = roi_h.to_f32() - uy2
+        (std.f32.min(a, b), std.f32.min(c, d), std.f32.max(a, b), std.f32.max(c, d))
+    } else {
+        (ux1, uy1, ux2, uy2)
+    }
+    let (x1, x2) = if hflip {
+        let a = roi_w.to_f32() - x2_r
+        let b = roi_w.to_f32() - x1_r
+        (std.f32.min(a, b), std.f32.max(a, b))
+    } else {
+        (x1_r, x2_r)
+    }
+    let rx_f = rx.to_f32()
+    let ry_f = ry.to_f32()
+    Rect {
+        x1: std.f32.clamp(x1 + rx_f, 0.0, img_w),
+        y1: std.f32.clamp(y1 + ry_f, 0.0, img_h),
+        x2: std.f32.clamp(x2 + rx_f, 0.0, img_w),
+        y2: std.f32.clamp(y2 + ry_f, 0.0, img_h)
+    }
+}
+
+/// Unmap a YOLO box `(cx, cy, bw, bh)` from a rotated sub-ROI tensor (`hflip = false`).
+pub fn unmap_roi_box(
+    cx: f32,
+    cy: f32,
+    bw: f32,
+    bh: f32,
+    scale: f32,
+    dx: f32,
+    dy: f32,
+    rx: u32,
+    ry: u32,
+    roi_w: u32,
+    roi_h: u32,
+    rot: i32,
+    img_w: f32,
+    img_h: f32
+) -> Rect {
+    unmap_roi_box_ex(cx, cy, bw, bh, scale, dx, dy, rx, ry, roi_w, roi_h, rot, false, img_w, img_h)
+}
+
+/// True if chest box `e` overlaps male-chest box `m` by IoU OR because wide `e` wraps
+/// both pecs containing single-pec `m`, OR small `e` (nipple) sits inside `m`.
+pub fn chest_matches_male(e: Rect, m: Rect) -> bool {
+    let inter = rect_inter(e, m)
+    if inter <= 0.0 { return false }
+    let ae = e.area() + 0.000001
+    let am = m.area() + 0.000001
+    let iou = inter / (ae + am - inter)
+    if iou >= 0.22 { return true }
+    if (inter / am) >= 0.55 && (inter / ae) >= 0.16 { return true }
+    if (inter / ae) >= 0.45 { return true }
+    false
+}
+
+/// Parse `booru` (`aa11` / `aa24`) explicit detections from a rotated/mirrored sub-ROI tensor.
+pub fn parse_booru_roi_ex(
+    raw: [f32],
+    d1: u64,
+    d2: u64,
+    scale: f32,
+    dx: f32,
+    dy: f32,
+    rx: u32,
+    ry: u32,
+    roi_w: u32,
+    roi_h: u32,
+    rot: i32,
+    hflip: bool,
+    img_w: f32,
+    img_h: f32,
+    conf_thresh: f32,
+    parts: DetectionParts
+) -> Vec<DetBox> {
+    let channels_first = d1 <= 100 && d2 > d1
+    let n_anchors = if channels_first { d2 } else { d1 }
+    let stride = if channels_first { d1 } else { d2 }
+    if stride <= 4 || n_anchors == 0 || scale <= 0.000001 { return [] }
+    let n_classes = stride - 4
+    let sprd_thresh = std.f32.min(conf_thresh, 0.30)
+    let cands: Vec<DetBox> = []
+
+    for a in 0..n_anchors {
+        let best_cls: u64 = 0
+        let best_score: f32 = 0.0
+        for c in 0..n_classes {
+            let score = if channels_first {
+                raw[(4 + c) * n_anchors + a]
+            } else {
+                raw[a * stride + (4 + c)]
+            }
+            if score > best_score {
+                best_score = score
+                best_cls = c
+            }
+        }
+        let req_thresh = if best_cls == 10 || best_cls == 12 { sprd_thresh } else { conf_thresh }
+        if best_score >= req_thresh {
+            if booru_explicit_kind(best_cls, parts) is .Some(kind) {
+                let cx = if channels_first { raw[a] } else { raw[a * stride] }
+                let cy = if channels_first { raw[n_anchors + a] } else { raw[a * stride + 1] }
+                let bw = if channels_first { raw[2 * n_anchors + a] } else { raw[a * stride + 2] }
+                let bh = if channels_first { raw[3 * n_anchors + a] } else { raw[a * stride + 3] }
+                let rect = unmap_roi_box_ex(cx, cy, bw, bh, scale, dx, dy, rx, ry, roi_w, roi_h, rot, hflip, img_w, img_h)
+                if rect.x2 > rect.x1 + 2.0 && rect.y2 > rect.y1 + 2.0 {
+                    cands.push(DetBox { kind, conf: best_score, rect, src: 0u8 })
+                }
+            }
+        }
+    }
+    nms_boxes(move cands, 0.45, true)
+}
+
+/// Parse `booru` (`aa11` / `aa24`) explicit detections from a rotated sub-ROI tensor (`hflip = false`).
+pub fn parse_booru_roi(
+    raw: [f32],
+    d1: u64,
+    d2: u64,
+    scale: f32,
+    dx: f32,
+    dy: f32,
+    rx: u32,
+    ry: u32,
+    roi_w: u32,
+    roi_h: u32,
+    rot: i32,
+    img_w: f32,
+    img_h: f32,
+    conf_thresh: f32,
+    parts: DetectionParts
+) -> Vec<DetBox> {
+    parse_booru_roi_ex(raw, d1, d2, scale, dx, dy, rx, ry, roi_w, roi_h, rot, false, img_w, img_h, conf_thresh, parts)
+}
+
+pub struct NevermoreAllOutput {
+    pub explicit: Vec<DetBox>
+    pub male_chests: Vec<DetBox>
+    pub fchecks: Vec<DetBox>
+}
+
+/// Single-pass `nevermore_v2_big_640` parser returning positive explicit anatomy,
+/// male bare chests (class 4), and female-breast/nipple evidence (classes 2 & 6).
+pub fn parse_nevermore_all_roi_ex(
+    raw: [f32],
+    d1: u64,
+    d2: u64,
+    scale: f32,
+    dx: f32,
+    dy: f32,
+    rx: u32,
+    ry: u32,
+    roi_w: u32,
+    roi_h: u32,
+    rot: i32,
+    hflip: bool,
+    img_w: f32,
+    img_h: f32,
+    parts: DetectionParts,
+    fbr_thr: f32,
+    nip_thr: f32,
+    other_thr: f32
+) -> NevermoreAllOutput {
+    let channels_first = d1 <= 100 && d2 > d1
+    let n_anchors = if channels_first { d2 } else { d1 }
+    let stride = if channels_first { d1 } else { d2 }
+    if stride <= 15 || n_anchors == 0 || scale <= 0.000001 {
+        return NevermoreAllOutput { explicit: [], male_chests: [], fchecks: [] }
+    }
+    let n_classes = stride - 4
+    let floor_t = std.f32.min(std.f32.min(fbr_thr, nip_thr), std.f32.min(other_thr, 0.22))
+    let c_exp: Vec<DetBox> = []
+    let c_male: Vec<DetBox> = []
+    let c_fchk: Vec<DetBox> = []
+    let min_hw = std.f32.max(12.0, std.f32.min(img_w, img_h) * 0.018)
+
+    for a in 0..n_anchors {
+        let best_cls: u64 = 0
+        let best_sc: f32 = 0.0
+        for c in 0..n_classes {
+            let sc = if channels_first {
+                raw[(4 + c) * n_anchors + a]
+            } else {
+                raw[a * stride + (4 + c)]
+            }
+            if sc > best_sc {
+                best_sc = sc
+                best_cls = c
+            }
+        }
+        if best_sc < floor_t { continue }
+
+        let cx = if channels_first { raw[a] } else { raw[a * stride] }
+        let cy = if channels_first { raw[n_anchors + a] } else { raw[a * stride + 1] }
+        let bw = if channels_first { raw[2 * n_anchors + a] } else { raw[a * stride + 2] }
+        let bh = if channels_first { raw[3 * n_anchors + a] } else { raw[a * stride + 3] }
+        let rect = unmap_roi_box_ex(cx, cy, bw, bh, scale, dx, dy, rx, ry, roi_w, roi_h, rot, hflip, img_w, img_h)
+        if rect.x2 <= rect.x1 + 2.0 || rect.y2 <= rect.y1 + 2.0 { continue }
+
+        if best_cls == 4 && best_sc >= 0.25 {
+            c_male.push(DetBox { kind: .FallbackBody, conf: best_sc, rect, src: 1u8 })
+        }
+        if (best_cls == 2 || best_cls == 6) && best_sc >= 0.25 {
+            // src 101 = female_breast_exposed, 102 = nipple_exposed
+            let fc_src: u8 = if best_cls == 2 { 101u8 } else { 102u8 }
+            c_fchk.push(DetBox { kind: .Breasts, conf: best_sc, rect, src: fc_src })
+        }
+        if best_cls == 2 && best_sc >= fbr_thr && parts.breasts {
+            c_exp.push(DetBox { kind: .Breasts, conf: best_sc, rect, src: 1u8 })
+        } else if best_cls == 11 && best_sc >= other_thr && parts.buttocks {
+            c_exp.push(DetBox { kind: .Buttocks, conf: best_sc, rect, src: 2u8 })
+        } else if (best_cls == 7 || best_cls == 9) && best_sc >= other_thr && parts.crotch {
+            c_exp.push(DetBox { kind: .Crotch, conf: best_sc, rect, src: 2u8 })
+        } else if best_cls == 6 && best_sc >= nip_thr && parts.breasts {
+            let mcx = (rect.x1 + rect.x2) * 0.5
+            let mcy = (rect.y1 + rect.y2) * 0.5
+            let hw = std.f32.max(min_hw, (rect.x2 - rect.x1) * 2.45)
+            let hh = std.f32.max(min_hw, (rect.y2 - rect.y1) * 2.45)
+            let exp_r = Rect {
+                x1: std.f32.clamp(mcx - hw, 0.0, img_w),
+                y1: std.f32.clamp(mcy - hh, 0.0, img_h),
+                x2: std.f32.clamp(mcx + hw, 0.0, img_w),
+                y2: std.f32.clamp(mcy + hh, 0.0, img_h)
+            }
+            c_exp.push(DetBox { kind: .Breasts, conf: best_sc, rect: exp_r, src: 1u8 })
+        }
+    }
+
+    NevermoreAllOutput {
+        explicit: nms_boxes(move c_exp, 0.45, false),
+        male_chests: nms_boxes(move c_male, 0.45, false),
+        fchecks: nms_boxes(move c_fchk, 0.45, false)
+    }
+}
+
+/// Convenience wrapper for `parse_nevermore_all_roi_ex` with `hflip = false`.
+pub fn parse_nevermore_all_roi(
+    raw: [f32],
+    d1: u64,
+    d2: u64,
+    scale: f32,
+    dx: f32,
+    dy: f32,
+    rx: u32,
+    ry: u32,
+    roi_w: u32,
+    roi_h: u32,
+    rot: i32,
+    img_w: f32,
+    img_h: f32,
+    parts: DetectionParts,
+    fbr_thr: f32,
+    nip_thr: f32,
+    other_thr: f32
+) -> NevermoreAllOutput {
+    parse_nevermore_all_roi_ex(raw, d1, d2, scale, dx, dy, rx, ry, roi_w, roi_h, rot, false, img_w, img_h, parts, fbr_thr, nip_thr, other_thr)
+}
+
+pub fn is_male_vetoed_booru(
+    e: DetBox,
+    males: [DetBox],
+    fchecks: [DetBox],
+    lower_cues: [Rect],
+    page_has_nonchest: bool
+) -> bool {
+    if e.kind != .Breasts && e.kind != .SideBoob { return false }
+    for m in 0..males.len() {
+        if !chest_matches_male(e.rect, males[m].rect) { continue }
+        // Upside-down / explicit-page guard: never let a weak upright male_breast box
+        // veto a high-confidence booru breast on a page with confirmed buttocks/crotch.
+        if page_has_nonchest && e.conf >= 0.78 && males[m].conf < 0.65 { continue }
+        if lower_cues.len() > 0 && rect_has_below(e.rect, lower_cues, 1.2, 3.0) { return false }
+        let ratio = if page_has_nonchest { 0.90 } else { 1.25 }
+        for f in 0..fchecks.len() {
+            if fchecks[f].src == 101u8 && rect_iou(e.rect, fchecks[f].rect) >= 0.12 &&
+                fchecks[f].conf >= males[m].conf * ratio {
+                return false
+            }
+            if page_has_nonchest && fchecks[f].src == 102u8 && rect_inter(e.rect, fchecks[f].rect) > 0.0 &&
+                fchecks[f].conf >= 0.45 && males[m].conf < 0.55 {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+pub fn is_male_vetoed_nv(e: DetBox, males: [DetBox], page_has_nonchest: bool) -> bool {
+    if e.kind != .Breasts { return false }
+    let mult = if page_has_nonchest { 1.15 } else { 0.65 }
+    for m in 0..males.len() {
+        if !chest_matches_male(e.rect, males[m].rect) { continue }
+        if males[m].conf >= e.conf * mult { return true }
+        if !page_has_nonchest && males[m].conf >= 0.35 && e.conf < males[m].conf * 1.35 { return true }
+    }
+    false
+}
+
+/// Remove false-positive boxes that lie >= 55% inside speech bubbles (conf < 0.88),
+/// plus nevermore ear/nose/forehead hallucinations >= 50% inside manga109 faces.
+pub fn apply_shield_fp_veto(move explicit: Vec<DetBox>, shields: [DetBox]) -> (Vec<DetBox>, u64) {
+    if explicit.len() == 0 || shields.len() == 0 {
+        return (move explicit, 0u64)
+    }
+    let kept: Vec<DetBox> = []
+    let vetoed: u64 = 0u64
+    for i in 0..explicit.len() {
+        let e = explicit[i]
+        let drop = false
+        let ew = e.rect.x2 - e.rect.x1
+        let eh = e.rect.y2 - e.rect.y1
+        if e.conf < 0.88 && ew > 2.0 && eh > 2.0 {
+            let cov: u32 = 0u32
+            for gy in 0..8u32 {
+                let py = e.rect.y1 + ((gy.to_f32() + 0.5) * 0.125) * eh
+                for gx in 0..8u32 {
+                    let px = e.rect.x1 + ((gx.to_f32() + 0.5) * 0.125) * ew
+                    for s in 0..shields.len() {
+                        if shields[s].kind != .Bubble { continue }
+                        let sr = shields[s].rect
+                        if px >= sr.x1 && px <= sr.x2 && py >= sr.y1 && py <= sr.y2 {
+                            cov += 1u32
+                            break
+                        }
+                    }
+                }
+            }
+            if cov >= 35u32 { drop = true }
+        }
+        if !drop && (e.src == 2u8 || (e.src == 1u8 && e.conf < 0.72)) {
+            let ea = e.rect.area() + 0.000001
+            for s in 0..shields.len() {
+                if shields[s].kind != .Face { continue }
+                if rect_inter(e.rect, shields[s].rect) / ea >= 0.50 {
+                    drop = true
+                    break
+                }
+            }
+        }
+        if drop {
+            vetoed += 1u64
+        } else {
+            kept.push(e)
+        }
+    }
+    (move kept, vetoed)
+}
+
 /// Remove `Breasts` / `SideBoob` detections that overlap a verified `male_breast_exposed` box,
-/// unless a lower-body explicit cue lies directly below the chest (full-body nude character).
+/// supporting both-pec containment, female-dominant override, and anatomical lower-body exemption.
 pub fn apply_male_chest_veto(
     move explicit: Vec<DetBox>,
-    male_chests: [Rect],
+    male_chests: [DetBox],
+    fchecks: [DetBox],
     lower_cues: [Rect],
-    iou_thresh: f32
+    page_has_nonchest: bool
 ) -> (Vec<DetBox>, u64) {
     if male_chests.len() == 0 {
         return (move explicit, 0u64)
@@ -372,19 +816,9 @@ pub fn apply_male_chest_veto(
     let vetoed: u64 = 0u64
     for i in 0..explicit.len() {
         let d = explicit[i]
-        let is_chest = d.kind == .Breasts || d.kind == .SideBoob
-        if is_chest {
-            let hit_male = for j in 0..male_chests.len() {
-                if rect_iou(d.rect, male_chests[j]) >= iou_thresh {
-                    break true
-                }
-            } else {
-                false
-            }
-            if hit_male && !rect_has_below(d.rect, lower_cues, 1.2, 3.0) {
-                vetoed += 1u64
-                continue
-            }
+        if is_male_vetoed_booru(d, male_chests, fchecks, lower_cues, page_has_nonchest) {
+            vetoed += 1u64
+            continue
         }
         kept.push(d)
     }
@@ -475,6 +909,136 @@ pub fn parse_manga109(
                 let y2 = std.f32.clamp((cy + bh * 0.5 - dy) * inv_scale, 0.0, img_h)
                 if x2 > x1 + 2.0 && y2 > y1 + 2.0 {
                     cands.push(DetBox { kind, conf: best_score, rect: Rect { x1, y1, x2, y2 } })
+                }
+            }
+        }
+    }
+    nms_boxes(move cands, 0.45, true)
+}
+
+/// True if a `Face` shield appears hallucinated right over a confirmed explicit box
+/// (center inside explicit box, >= 35% of face area covered, or >= 25% of explicit box covered).
+pub fn is_hallucinated_face_shield(face: DetBox, explicit: [DetBox]) -> bool {
+    if face.kind != .Face { return false }
+    let sr = face.rect
+    if sr.x2 <= sr.x1 || sr.y2 <= sr.y1 { return false }
+    let cx = (sr.x1 + sr.x2) * 0.5
+    let cy = (sr.y1 + sr.y2) * 0.5
+    let fa = std.f32.max(1.0, sr.area())
+    for i in 0..explicit.len() {
+        let eb = explicit[i]
+        let er = eb.rect
+        if er.x2 <= er.x1 || er.y2 <= er.y1 { continue }
+        if eb.conf > 0.0 && eb.conf < 0.45 { continue }
+        let inter = rect_inter(sr, er)
+        if inter <= 0.0 { continue }
+        let ea = std.f32.max(1.0, er.area())
+        let center_inside = cx >= er.x1 && cx <= er.x2 && cy >= er.y1 && cy <= er.y2
+        if center_inside || (inter / fa) >= 0.35 || (inter / ea) >= 0.25 {
+            return true
+        }
+    }
+    false
+}
+
+/// Drop hallucinated `Face` shields overlapping confirmed explicit anatomy (matches live macOS anti-hole guard).
+pub fn filter_hallucinated_face_shields(move shields: Vec<DetBox>, explicit: [DetBox]) -> Vec<DetBox> {
+    if shields.len() == 0 || explicit.len() == 0 {
+        return move shields
+    }
+    let kept: Vec<DetBox> = []
+    for i in 0..shields.len() {
+        let sb = shields[i]
+        if is_hallucinated_face_shield(sb, explicit) { continue }
+        kept.push(sb)
+    }
+    kept
+}
+
+/// ROI-aware `marco_balloon_v8n_480` parser.
+pub fn parse_marco_balloons_roi(
+    raw: [f32],
+    d1: u64,
+    d2: u64,
+    scale: f32,
+    dx: f32,
+    dy: f32,
+    rx: u32,
+    ry: u32,
+    roi_w: u32,
+    roi_h: u32,
+    img_w: f32,
+    img_h: f32,
+    conf_thresh: f32
+) -> Vec<DetBox> {
+    let channels_first = d1 <= 32 && d2 > d1
+    let n_anchors = if channels_first { d2 } else { d1 }
+    let stride = if channels_first { d1 } else { d2 }
+    if stride < 5 || n_anchors == 0 || scale <= 0.000001 { return [] }
+    let cands: Vec<DetBox> = []
+
+    for a in 0..n_anchors {
+        let sc = if channels_first { raw[4 * n_anchors + a] } else { raw[a * stride + 4] }
+        if sc >= conf_thresh {
+            let cx = if channels_first { raw[a] } else { raw[a * stride] }
+            let cy = if channels_first { raw[n_anchors + a] } else { raw[a * stride + 1] }
+            let bw = if channels_first { raw[2 * n_anchors + a] } else { raw[a * stride + 2] }
+            let bh = if channels_first { raw[3 * n_anchors + a] } else { raw[a * stride + 3] }
+            let rect = unmap_roi_box(cx, cy, bw, bh, scale, dx, dy, rx, ry, roi_w, roi_h, 0i32, img_w, img_h)
+            if rect.x2 > rect.x1 + 4.0 && rect.y2 > rect.y1 + 4.0 {
+                cands.push(DetBox { kind: .Bubble, conf: sc, rect })
+            }
+        }
+    }
+    nms_boxes(move cands, 0.45, true)
+}
+
+/// ROI-aware `deepghs/manga109_yolo` parser into Face, Frame, and Text detections.
+pub fn parse_manga109_roi(
+    raw: [f32],
+    d1: u64,
+    d2: u64,
+    scale: f32,
+    dx: f32,
+    dy: f32,
+    rx: u32,
+    ry: u32,
+    roi_w: u32,
+    roi_h: u32,
+    img_w: f32,
+    img_h: f32,
+    conf_thresh: f32
+) -> Vec<DetBox> {
+    let channels_first = d1 <= 100 && d2 > d1
+    let n_anchors = if channels_first { d2 } else { d1 }
+    let stride = if channels_first { d1 } else { d2 }
+    if stride <= 4 || n_anchors == 0 || scale <= 0.000001 { return [] }
+    let n_classes = stride - 4
+    let cands: Vec<DetBox> = []
+
+    for a in 0..n_anchors {
+        let best_cls: u64 = 0
+        let best_score: f32 = 0.0
+        for c in 0..n_classes {
+            let score = if channels_first {
+                raw[(4 + c) * n_anchors + a]
+            } else {
+                raw[a * stride + (4 + c)]
+            }
+            if score > best_score {
+                best_score = score
+                best_cls = c
+            }
+        }
+        if best_score >= conf_thresh {
+            if manga109_kind(best_cls) is .Some(kind) {
+                let cx = if channels_first { raw[a] } else { raw[a * stride] }
+                let cy = if channels_first { raw[n_anchors + a] } else { raw[a * stride + 1] }
+                let bw = if channels_first { raw[2 * n_anchors + a] } else { raw[a * stride + 2] }
+                let bh = if channels_first { raw[3 * n_anchors + a] } else { raw[a * stride + 3] }
+                let rect = unmap_roi_box(cx, cy, bw, bh, scale, dx, dy, rx, ry, roi_w, roi_h, 0i32, img_w, img_h)
+                if rect.x2 > rect.x1 + 2.0 && rect.y2 > rect.y1 + 2.0 {
+                    cands.push(DetBox { kind, conf: best_score, rect })
                 }
             }
         }
